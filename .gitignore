@@ -1,0 +1,68 @@
+# Python environments and bytecode
+.venv/
+**/.venv/
+venv/
+**/venv/
+.uv-cache/
+**/__pycache__/
+**/*.py[cod]
+**/*.pyd
+
+# Python test and lint output
+.pytest_cache/
+**/.pytest_cache/
+.ruff_cache/
+**/.ruff_cache/
+.mypy_cache/
+**/.mypy_cache/
+.tox/
+**/.tox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Frontend dependencies and generated bundles
+**/node_modules/
+**/dist/
+**/*.tsbuildinfo
+coverage/
+playwright-report/
+test-results/
+npm-debug.log*
+
+# Python build output
+build/
+**/build/
+*.egg-info/
+**/*.egg-info/
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Local databases, runtime artifacts, logs, and media
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.wav
+*.mp3
+*.m4a
+*.ogg
+*.flac
+*.jsonl
+data/*
+!data/fixtures/
+!data/fixtures/**
+output/
+local_tests/
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo

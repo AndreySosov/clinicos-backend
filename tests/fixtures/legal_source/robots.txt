@@ -1,0 +1,14 @@
+User-agent: *
+Disallow: /Error
+Disallow: /Rss
+Disallow: /app
+Disallow: /js
+Disallow: /images
+Disallow: /lib
+Disallow: /css
+Disallow: /Svg
+Disallow: /webfonts
+Disallow: /HtmlConstructor
+Disallow: /Search
+Disallow: /File
+Sitemap: http://publication.pravo.gov.ru/sitemap.xml

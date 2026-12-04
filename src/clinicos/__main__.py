@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import date
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+
+from clinicos.config import get_settings, load_environment
+from clinicos.regulations.application import check_source, create_watch
+from clinicos.regulations.infrastructure.document_processing import (
+    process_candidate_document,
+)
+from clinicos.regulations.infrastructure.models import LegalActRow, PublicationRow
+from clinicos.regulations.infrastructure.repositories import (
+    SourceCheckAlreadyRunning,
+    SqlRegulationsRepository,
+    source_check_connection,
+)
+from clinicos.regulations.infrastructure.source_fixture import JsonFixtureSource
+from clinicos.regulations.infrastructure.source_pravo import PravoPublicationSource
+from clinicos.regulations.infrastructure.storage import FileArtifactStore
+
+
+def _database_url() -> str:
+    return get_settings().database_url
+
+
+def _engine():
+    return create_engine(_database_url())
+
+
+def _data_dir() -> Path:
+    return get_settings().data_dir
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="clinicos")
+    commands = parser.add_subparsers(dest="area", required=True)
+    db = commands.add_parser("db")
+    db_commands = db.add_subparsers(dest="db_command", required=True)
+    db_commands.add_parser("upgrade")
+    regulations = commands.add_parser("regulations")
+    regs = regulations.add_subparsers(dest="regulations_command", required=True)
+    watch = regs.add_parser("watch")
+    watch_commands = watch.add_subparsers(dest="watch_command", required=True)
+    add = watch_commands.add_parser("add")
+    add.add_argument("--external-id", required=True)
+    add.add_argument("--title", required=True)
+    check = regs.add_parser("check")
+    check.add_argument("--source", choices=["fixture", "pravo"], required=True)
+    check.add_argument("--from-date", type=date.fromisoformat)
+    check.add_argument("--through-date", type=date.fromisoformat)
+    regs.add_parser("list")
+    review = regs.add_parser("review")
+    review.add_argument("--retry", action="store_true")
+    serve = commands.add_parser("serve")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    demo = commands.add_parser("demo")
+    demo_commands = demo.add_subparsers(dest="demo_command", required=True)
+    demo_commands.add_parser("seed")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_environment()
+    args = _parser().parse_args(argv)
+    if args.area == "db":
+        config = Config("alembic.ini")
+        config.set_main_option("sqlalchemy.url", _database_url().replace("%", "%%"))
+        command.upgrade(config, "head")
+        return 0
+
+    engine = _engine()
+    try:
+        if args.area == "serve":
+            from clinicos.web import serve
+
+            return serve(engine, host=args.host, port=args.port)
+        if args.area == "demo":
+            from clinicos.regulations.clinic_workflow import seed_demo_data
+
+            with Session(engine) as session:
+                act, document = seed_demo_data(
+                    session, FileArtifactStore(_data_dir() / "artifacts")
+                )
+                session.commit()
+                print(f"demo_data_ready act={act.external_id} document={document.external_key}")
+            return 0
+        with Session(engine) as session:
+            repo = SqlRegulationsRepository(session)
+            if args.regulations_command == "watch":
+                act = repo.find_act_by_external_id(args.external_id)
+                if act is None:
+                    act = repo.add_act(args.external_id, args.title)
+                entry = create_watch(repo, act.id)
+                session.commit()
+                print(f"watching act={act.external_id} watch_id={entry.id}")
+                return 0
+            if args.regulations_command == "check":
+                source = (
+                    PravoPublicationSource()
+                    if args.source == "pravo"
+                    else JsonFixtureSource(get_settings().fixture_file)
+                )
+                try:
+                    with source_check_connection(engine, source.name):
+                        result = check_source(
+                            repo,
+                            source,
+                            FileArtifactStore(_data_dir() / "artifacts"),
+                            from_date=args.from_date,
+                            through_date=args.through_date,
+                            candidate_processor=process_candidate_document,
+                        )
+                        session.commit()
+                except SourceCheckAlreadyRunning as exc:
+                    print(str(exc), file=sys.stderr)
+                    return 2
+                print(
+                    f"check={result.id} status={result.status} "
+                    f"publications={result.publication_count} "
+                    f"coverage={result.coverage_state} "
+                    f"through={result.coverage_through or 'unknown'}"
+                )
+                if result.coverage_message:
+                    print(result.coverage_message)
+                if result.error_message:
+                    print(result.error_message, file=sys.stderr)
+                    return 1
+                if result.status.value == "incomplete_coverage":
+                    return 3
+                return 0
+            if args.regulations_command == "list":
+                for act in session.scalars(select(LegalActRow).order_by(LegalActRow.title)):
+                    print(f"act={act.external_id} title={act.title}")
+                for publication in session.scalars(
+                    select(PublicationRow).order_by(PublicationRow.detected_at)
+                ):
+                    print(
+                        f"publication={publication.external_id or publication.dedup_key} "
+                        f"kind={publication.kind} state={publication.processing_state} "
+                        f"sha256={publication.artifact_sha256}"
+                    )
+                return 0
+            if args.regulations_command == "review":
+                rows = list(
+                    session.scalars(
+                        select(PublicationRow)
+                        .where(PublicationRow.link_state == "needs_review")
+                        .order_by(PublicationRow.detected_at)
+                    )
+                )
+                if args.retry:
+                    watched = repo.list_watched_acts()
+                    for publication in rows:
+                        metadata = publication.source_metadata
+                        if metadata.get("analysis_status") == "completed":
+                            continue
+                        metadata, processing_state = process_candidate_document(
+                            path=Path(publication.artifact_path),
+                            source_metadata=metadata,
+                            watched_acts=watched,
+                            publication_id=publication.external_id or "",
+                            publication_url=publication.source_url or "",
+                        )
+                        publication.source_metadata = metadata
+                        publication.processing_state = processing_state
+                    session.commit()
+                for publication in rows:
+                    metadata = publication.source_metadata
+                    print(
+                        json.dumps(
+                            {
+                                "publication_id": publication.external_id,
+                                "publication_title": metadata.get("official_title"),
+                                "publication_url": publication.source_url,
+                                "link_state": publication.link_state,
+                                "processing_state": publication.processing_state,
+                                "text_extraction": metadata.get("text_extraction"),
+                                "detected_act_mentions": metadata.get("detected_act_mentions", []),
+                                "analysis_status": metadata.get("analysis_status"),
+                                "analysis_error": metadata.get("analysis_error"),
+                                "change_analysis": metadata.get("change_analysis"),
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                            default=str,
+                        )
+                    )
+                return 0
+    finally:
+        engine.dispose()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

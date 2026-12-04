@@ -1,0 +1,22 @@
+{
+  "publications": [
+    {
+      "source_id": "fixture-amendment-001",
+      "kind": "amendment",
+      "source_url": "fixture://demo/amendment-001",
+      "published_on": null,
+      "effective_on": null,
+      "related_act_external_ids": ["LAW-DEMO-001"],
+      "text": "Синтетический первоисточник fixture. Поправка к демонстрационному акту."
+    },
+    {
+      "source_id": "fixture-edition-002",
+      "kind": "consolidated_edition",
+      "source_url": "fixture://demo/consolidated-002",
+      "published_on": "2026-01-15T00:00:00+03:00",
+      "effective_on": null,
+      "related_act_external_ids": ["LAW-DEMO-001"],
+      "text": "Синтетическая консолидированная редакция демонстрационного акта."
+    }
+  ]
+}

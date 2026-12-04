@@ -1,0 +1,97 @@
+# Разработка ClinicOS
+
+Корень `ClinicOS` является корнем Python-проекта. React frontend находится в соседнем самостоятельном проекте `../ClinicOS_frontend/`. Python-команды выполняются из корня `ClinicOS`, npm-команды — из `../ClinicOS_frontend/`. Требуются Python 3.12, `uv`, Node.js и npm.
+
+## Установка и локальный запуск
+
+```powershell
+# Установить приложение и инструменты разработки из корня ClinicOS.
+uv sync --extra dev
+
+# Создать корневой .env из шаблона, если локальные настройки ещё не заданы.
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+
+# Создать или обновить локальную схему БД.
+uv run python -m clinicos db upgrade
+
+# Добавить синтетическую клинику и нормативный акт для демо.
+uv run python -m clinicos demo seed
+
+# Запустить backend API в первом окне PowerShell на http://127.0.0.1:8000.
+uv run python -m clinicos serve
+```
+
+Во втором окне PowerShell, начав из корня `ClinicOS`:
+
+```powershell
+# Перейти в отдельный frontend-проект.
+Set-Location ..\ClinicOS_frontend
+
+# Установить frontend-зависимости из lock-файла.
+npm ci
+
+# Запустить React на http://127.0.0.1:5173; Vite proxy направит /api в backend.
+npm run dev
+```
+
+Для офлайн-тестов внешняя БД и LLM не требуются: обычные тесты используют SQLite in-memory и сохранённые фикстуры. Настройки БД, LLM и OCR задаются в корневом `.env`; не коммитьте его.
+
+## Проверки
+
+```powershell
+# Из корня ClinicOS: выполнить все unit и offline HTTP E2E тесты.
+uv run pytest
+
+# Из корня ClinicOS: проверить полный путь сохранённого PDF -> предложение -> решение.
+uv run pytest tests/test_offline_e2e.py -vv
+
+# Из корня ClinicOS: проверить Python-код Ruff.
+uv run ruff check .
+
+# Перейти из корня ClinicOS в соседний frontend и проверить API-клиент React.
+Set-Location ..\ClinicOS_frontend
+
+# Выполнить unit-тесты frontend API-клиента.
+npm test
+
+# После изменений frontend проверить типы и production-сборку.
+npm run build
+
+# Вернуться в корень ClinicOS для следующих Python-команд.
+Set-Location ..\ClinicOS
+```
+
+Live-проверка официального источника делает сетевой запрос, а тест PostgreSQL требует отдельную пустую тестовую БД. Эти проверки не запускаются обычным `uv run pytest`.
+
+## Миграции
+
+ORM-схема: `src/clinicos/regulations/infrastructure/models.py`. Ревизии: `migrations/versions/`. При необходимости добавить ревизию выполняйте команду из корня `ClinicOS`:
+
+```powershell
+# Создать Alembic ревизию на основе изменений ORM-моделей; результат обязательно просмотреть.
+uv run alembic revision --autogenerate -m "describe_schema_change"
+
+# Применить все миграции к DATABASE_URL из корневого .env.
+uv run python -m clinicos db upgrade
+
+# Проверить статус Alembic после миграции.
+uv run alembic current
+```
+
+Перед завершением изменения схемы проверьте upgrade/downgrade и обновите `docs/DATA_CONTRACTS.md`. PostgreSQL интеграционные тесты запускайте только на отдельной пустой тестовой БД: они выполняют миграционный цикл и сохраняют синтетическую строку для проверки unique constraints. Не направляйте `CLINICOS_TEST_DATABASE_URL` на рабочую БД.
+
+## Интеграционные проверки по запросу
+
+```powershell
+# Из корня ClinicOS: включить live-тесты источника; эти тесты используют сеть.
+$env:CLINICOS_RUN_LIVE_SOURCE='1'
+uv run pytest tests/integration/test_pravo_source_live.py -m integration -vv
+
+# Из корня ClinicOS: включить PostgreSQL тесты после настройки отдельной пустой тестовой БД.
+$env:CLINICOS_RUN_POSTGRES_TESTS='1'
+uv run pytest tests/integration/test_postgres_regulations.py -m integration -vv
+```
+
+## Ограничения разработки
+
+Не добавляйте пустые каталоги будущих модулей. Доменный код не должен импортировать SQLAlchemy или адаптеры. Ошибки получения источника должны сохранять состояние `failed`, а не `checked_no_changes`.

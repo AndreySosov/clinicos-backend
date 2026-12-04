@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Как устроен сервис анализа звонков — Эстилайн</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #17303e;
+  --muted: #607583;
+  --line: #dfe8e8;
+  --paper: #ffffff;
+  --canvas: #f2f7f6;
+  --green: #147a68;
+  --green-dark: #0b5d4e;
+  --green-pale: #e8f4f0;
+  --blue: #426f92;
+  --blue-pale: #edf4f9;
+  --gold: #96631f;
+  --gold-pale: #fff6e7;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 16px/1.6 "Segoe UI", Arial, sans-serif;
+}
+main { width: min(1120px, calc(100% - 44px)); margin: 40px auto 64px; }
+.hero {
+  padding: 34px 38px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: linear-gradient(130deg, #fff 58%, #eaf5f1 100%);
+  box-shadow: 0 12px 35px #24483d0b;
+}
+.eyebrow { margin: 0 0 8px; color: var(--green); font-size: 12px; font-weight: 750;
+  letter-spacing: .13em; }
+h1 { max-width: 780px; margin: 0; font-size: clamp(30px, 4vw, 43px); line-height: 1.16;
+  letter-spacing: -.035em; }
+.intro { max-width: 730px; margin: 13px 0 0; color: var(--muted); font-size: 17px; }
+section { margin-top: 36px; }
+.section-head { display: flex; align-items: end; justify-content: space-between; gap: 18px;
+  margin-bottom: 17px; }
+h2 { margin: 0; font-size: 23px; letter-spacing: -.015em; }
+.section-note { margin: 0; color: var(--muted); font-size: 13px; }
+.flow {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) 34px minmax(0,1fr) 34px minmax(0,1fr) 34px minmax(0,1fr);
+  align-items: stretch;
+}
+.step {
+  min-height: 190px;
+  padding: 21px 19px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--paper);
+  box-shadow: 0 5px 18px #24483d08;
+}
+.step-top { display: flex; align-items: center; gap: 11px; margin-bottom: 13px; }
+.number { display: grid; place-items: center; flex: none; width: 31px; height: 31px;
+  border-radius: 50%; background: var(--green-pale); color: var(--green-dark);
+  font-size: 14px; font-weight: 750; }
+h3 { margin: 0; font-size: 17px; line-height: 1.3; }
+.step p { margin: 0; color: var(--muted); font-size: 14px; }
+.arrow { display: grid; place-items: center; color: #8aaba1; font-size: 25px; }
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 9px;
+  margin-top: 15px;
+  padding: 13px 16px;
+  border: 1px solid #cfe5de;
+  border-radius: 12px;
+  background: var(--green-pale);
+}
+.facts strong { margin-right: 4px; font-size: 13px; }
+.fact-chip { padding: 5px 10px; border: 1px solid #d3e8e1; border-radius: 99px;
+  background: #fff; color: #31584f; font-size: 12px; }
+.split-label { margin: 29px 0 13px; color: var(--muted); font-size: 13px; font-weight: 700;
+  text-align: center; }
+.branch-line { width: 1px; height: 22px; margin: 0 auto; background: #a9c5bc; }
+.outputs { position: relative; display: grid; grid-template-columns: repeat(3,minmax(0,1fr));
+  gap: 15px; padding-top: 20px; }
+.outputs::before { content: ""; position: absolute; top: 0; left: 16.67%; right: 16.67%;
+  height: 1px; background: #a9c5bc; }
+.output {
+  position: relative;
+  min-height: 182px;
+  padding: 22px 22px 20px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--paper);
+  box-shadow: 0 5px 18px #24483d08;
+}
+.output::before { content: ""; position: absolute; top: -20px; left: 50%; width: 1px;
+  height: 20px; background: #a9c5bc; }
+.output-label { display: inline-block; margin-bottom: 12px; padding: 4px 9px;
+  border-radius: 99px; background: var(--blue-pale); color: var(--blue);
+  font-size: 11px; font-weight: 700; }
+.output h3 { margin-bottom: 8px; font-size: 18px; }
+.output p { margin: 0; color: var(--muted); font-size: 14px; }
+.output.quality { border-top: 3px solid #7ba8c5; }
+.output.analytics { border-top: 3px solid #75b5a3; }
+.output.management { border-top: 3px solid #d3a453; background: #fffefa; }
+.human-source {
+  display: grid;
+  grid-template-columns: minmax(180px,.8fr) 40px minmax(0,2fr);
+  align-items: center;
+  gap: 14px;
+  margin-top: 22px;
+  padding: 18px;
+  border: 1px solid #ecdcbf;
+  border-radius: 15px;
+  background: var(--gold-pale);
+}
+.human-source strong { display: block; margin-bottom: 4px; color: #6d4b1e; }
+.human-source p { margin: 0; color: #7e6b4c; font-size: 13px; }
+.human-arrow { color: #bd9453; font-size: 24px; text-align: center; }
+.human-targets { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 11px; }
+.human-target { padding: 12px 14px; border: 1px solid #efdfc3; border-radius: 10px;
+  background: #fff; }
+.human-target b { display: block; margin-bottom: 3px; color: #63491f; font-size: 13px; }
+.human-target span { color: #7e6b4c; font-size: 12px; }
+.result {
+  display: grid;
+  grid-template-columns: minmax(190px,.65fr) minmax(0,1.6fr);
+  align-items: center;
+  gap: 22px;
+  margin-top: 34px;
+  padding: 24px 28px;
+  border-radius: 16px;
+  background: var(--green-dark);
+  color: #fff;
+}
+.result h2 { color: #fff; font-size: 20px; }
+.result p { margin: 6px 0 0; color: #c9e3dc; font-size: 13px; }
+.result-chain { display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 9px; }
+.result-chain span { padding: 8px 12px; border: 1px solid #ffffff38; border-radius: 9px;
+  background: #ffffff12; font-size: 13px; font-weight: 650; }
+.result-chain i { color: #b8d9cf; font-style: normal; }
+.footnote { margin: 16px 2px 0; color: var(--muted); font-size: 12px; text-align: right; }
+@media (max-width: 900px) {
+  main { width: min(760px, calc(100% - 32px)); margin-top: 24px; }
+  .flow { grid-template-columns: 1fr; gap: 9px; }
+  .step { min-height: auto; }
+  .arrow { height: 20px; transform: rotate(90deg); }
+  .outputs { grid-template-columns: 1fr; gap: 12px; }
+  .output { min-height: auto; }
+  .outputs::before,.output::before { display: none; }
+  .outputs { padding-top: 0; }
+  .split-label { margin-top: 25px; }
+}
+@media (max-width: 600px) {
+  main { width: calc(100% - 22px); margin: 11px auto 30px; }
+  .hero { padding: 25px 22px; border-radius: 15px; }
+  .intro { font-size: 15px; }
+  .section-head { display: block; }
+  .section-note { margin-top: 5px; }
+  .human-source { grid-template-columns: 1fr; }
+  .human-arrow { transform: rotate(90deg); line-height: 1; }
+  .human-targets { grid-template-columns: 1fr; }
+  .result { grid-template-columns: 1fr; padding: 22px; }
+  .result-chain { justify-content: flex-start; }
+}
+@page { size: A4 landscape; margin: 8mm; }
+@media print {
+  body { background: #fff; font-size: 8.5pt; line-height: 1.32; }
+  main { width: 100%; margin: 0; }
+  .hero,.step,.output { box-shadow: none; }
+  .hero { padding: 13px 18px; }
+  .eyebrow { margin-bottom: 3px; font-size: 8pt; }
+  h1 { font-size: 21pt; }
+  .intro { margin-top: 5px; font-size: 10pt; }
+  section { margin-top: 13px; }
+  .section-head { margin-bottom: 7px; }
+  h2 { font-size: 14pt; }
+  .section-note { font-size: 8pt; }
+  .flow { grid-template-columns: minmax(0,1fr) 17px minmax(0,1fr) 17px minmax(0,1fr) 17px minmax(0,1fr); }
+  .step { min-height: 0; padding: 9px; border-radius: 8px; }
+  .step-top { gap: 6px; margin-bottom: 5px; }
+  .number { width: 22px; height: 22px; font-size: 9pt; }
+  h3 { font-size: 10pt; }
+  .step p { font-size: 8pt; }
+  .arrow { font-size: 17pt; }
+  .facts { gap: 5px; margin-top: 7px; padding: 6px 9px; border-radius: 7px; }
+  .facts strong { font-size: 8pt; }
+  .fact-chip { padding: 3px 7px; font-size: 7pt; }
+  .split-label { margin: 10px 0 5px; font-size: 8pt; }
+  .branch-line { height: 10px; }
+  .outputs { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; padding-top: 10px; }
+  .output { min-height: 0; padding: 10px; border-radius: 8px; }
+  .output-label { margin-bottom: 5px; padding: 2px 6px; font-size: 7pt; }
+  .output h3 { margin-bottom: 4px; font-size: 11pt; }
+  .output p { font-size: 8pt; }
+  .human-source { grid-template-columns: minmax(140px,.8fr) 20px minmax(0,2fr);
+    gap: 7px; margin-top: 9px; padding: 8px; border-radius: 8px; }
+  .human-source strong { margin-bottom: 2px; font-size: 8.5pt; }
+  .human-source p { font-size: 7.5pt; }
+  .human-arrow { font-size: 15pt; }
+  .human-targets { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+  .human-target { padding: 7px 8px; border-radius: 6px; }
+  .human-target b { margin-bottom: 2px; font-size: 8pt; }
+  .human-target span { font-size: 7pt; }
+  .result { grid-template-columns: minmax(160px,.65fr) minmax(0,1.6fr);
+    gap: 10px; margin-top: 12px; padding: 11px 14px; border-radius: 9px; }
+  .result h2 { font-size: 12pt; }
+  .result p { margin-top: 3px; font-size: 8pt; }
+  .result-chain { gap: 5px; }
+  .result-chain span { padding: 5px 7px; border-radius: 6px; font-size: 7.5pt; }
+  .result-chain i { font-size: 8pt; }
+  .footnote { margin-top: 6px; font-size: 7pt; }
+  .result { break-inside: avoid; }
+  .hero,.step,.output,.human-source,.result { break-inside: avoid; }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <p class="eyebrow">КЛИНИКА «ЭСТИЛАЙН»</p>
+    <h1>Как сервис превращает телефонные разговоры в понятные решения</h1>
+    <p class="intro">От аудиозаписи — к краткой картине обращений и вопросам, на которые стоит обратить внимание руководителю.</p>
+  </header>
+
+  <section aria-labelledby="flow-title">
+    <div class="section-head">
+      <h2 id="flow-title">Путь одного разговора</h2>
+      <p class="section-note">Четыре последовательных шага</p>
+    </div>
+    <div class="flow">
+      <article class="step">
+        <div class="step-top"><span class="number">1</span><h3>Разговоры клиники</h3></div>
+        <p>Записи разговоров клиентов, сотрудников и партнёров поступают на обработку.</p>
+      </article>
+      <div class="arrow" aria-hidden="true">→</div>
+      <article class="step">
+        <div class="step-top"><span class="number">2</span><h3>Сбор и хранение</h3></div>
+        <p>Каждая запись сохраняется, чтобы её можно было расшифровать и разобрать.</p>
+      </article>
+      <div class="arrow" aria-hidden="true">→</div>
+      <article class="step">
+        <div class="step-top"><span class="number">3</span><h3>Расшифровка разговора</h3></div>
+        <p>Сервис переводит речь в текст и сохраняет ход беседы.</p>
+      </article>
+      <div class="arrow" aria-hidden="true">→</div>
+      <article class="step">
+        <div class="step-top"><span class="number">4</span><h3>Разбор содержания</h3></div>
+        <p>Сервис выделяет тему обращения, услуги, договорённости и итог разговора.</p>
+      </article>
+    </div>
+    <div class="facts" aria-label="Что выделяется из разговора">
+      <strong>Из разговора выделяются:</strong>
+      <span class="fact-chip">тема обращения</span>
+      <span class="fact-chip">интерес к услуге</span>
+      <span class="fact-chip">вопрос записи</span>
+      <span class="fact-chip">обещание перезвонить</span>
+      <span class="fact-chip">результат разговора</span>
+    </div>
+  </section>
+
+  <section aria-labelledby="use-title">
+    <div class="section-head">
+      <h2 id="use-title">Как используются результаты</h2>
+      <p class="section-note">Из одного разбора получаются разные виды сводок</p>
+    </div>
+    <div class="split-label">Результаты разбора разговоров</div>
+    <div class="branch-line" aria-hidden="true"></div>
+    <div class="outputs">
+      <article class="output analytics">
+        <span class="output-label">Сводная картина</span>
+        <h3>Отчёты по звонкам</h3>
+        <p>Показывают, с какими вопросами обращаются клиенты, какие услуги обсуждают и чем заканчиваются разговоры.</p>
+      </article>
+      <article class="output quality">
+        <span class="output-label">Проверка точности</span>
+        <h3>Сравнение с проверенными примерами</h3>
+        <p>Помогает понять, насколько верно сервис выделяет тему, договорённости и результат разговора.</p>
+      </article>
+      <article class="output management">
+        <span class="output-label">Для руководителя</span>
+        <h3>Управленческая сводка</h3>
+        <p>Объединяет повторяющиеся ситуации и предлагает, что стоит проверить или сделать.</p>
+      </article>
+    </div>
+
+    <div class="human-source">
+      <div>
+        <strong>Примеры, проверенные человеком</strong>
+        <p>Для текущей демонстрации вручную разобраны 10 разговоров.</p>
+      </div>
+      <div class="human-arrow" aria-hidden="true">→</div>
+      <div class="human-targets">
+        <div class="human-target">
+          <b>Проверка точности</b>
+          <span>Автоматический разбор сравнивается с человеческой оценкой.</span>
+        </div>
+        <div class="human-target">
+          <b>Первые управленческие ситуации</b>
+          <span>В сводку попадают факты, подтверждённые при прослушивании.</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="result" aria-labelledby="result-title">
+    <div>
+      <h2 id="result-title">Что получает руководитель</h2>
+      <p>Короткий и понятный переход от разговора к следующему шагу.</p>
+    </div>
+    <div class="result-chain" aria-label="Структура управленческой сводки">
+      <span>Что произошло</span><i>→</i>
+      <span>Что могло повлиять</span><i>→</i>
+      <span>Какой есть риск</span><i>→</i>
+      <span>Что стоит сделать</span>
+    </div>
+  </section>
+  <p class="footnote">Номера звонков в отчёте помогают найти разговор, на котором основан вывод.</p>
+</main>
+</body>
+</html>

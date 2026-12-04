@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import date
+from uuid import uuid4
+
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session
+
+from clinicos.regulations.domain import LegalAct, SourceCheck, WatchEntry
+from clinicos.regulations.infrastructure.models import (
+    LegalActRow,
+    PublicationRow,
+    SourceCheckRow,
+    WatchlistRow,
+)
+
+
+class SourceCheckAlreadyRunning(RuntimeError):
+    """Another ClinicOS process holds the PostgreSQL source-check lock."""
+
+
+@contextmanager
+def source_check_connection(engine: Engine, source_name: str) -> Iterator:
+    """Hold a source-scoped PostgreSQL advisory lock for one CLI check."""
+    connection = engine.connect()
+    locked = False
+    try:
+        if engine.dialect.name == "postgresql":
+            locked = bool(
+                connection.scalar(
+                    text("SELECT pg_try_advisory_lock(1936223854, hashtext(:source_name))"),
+                    {"source_name": source_name},
+                )
+            )
+            connection.commit()
+            if not locked:
+                raise SourceCheckAlreadyRunning(f"A {source_name} source check is already running.")
+        yield connection
+    finally:
+        if locked:
+            connection.execute(
+                text("SELECT pg_advisory_unlock(1936223854, hashtext(:source_name))"),
+                {"source_name": source_name},
+            )
+            connection.commit()
+        connection.close()
+
+
+class SqlRegulationsRepository:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def add_act(self, external_id: str, title: str) -> LegalAct:
+        row = LegalActRow(id=uuid4(), external_id=external_id, title=title)
+        self.session.add(row)
+        self.session.flush()
+        return LegalAct(id=row.id, external_id=row.external_id, title=row.title)
+
+    def find_act_by_external_id(self, external_id: str) -> LegalAct | None:
+        row = self.session.scalar(select(LegalActRow).where(LegalActRow.external_id == external_id))
+        return LegalAct(id=row.id, external_id=row.external_id, title=row.title) if row else None
+
+    def list_watched_acts(self) -> list[LegalAct]:
+        query = select(LegalActRow).join(WatchlistRow).where(WatchlistRow.enabled.is_(True))
+        return [
+            LegalAct(id=row.id, external_id=row.external_id, title=row.title)
+            for row in self.session.scalars(query)
+        ]
+
+    def last_coverage_through(self, source_name: str) -> date | None:
+        return self.session.scalar(
+            select(SourceCheckRow.coverage_through)
+            .where(
+                SourceCheckRow.source_name == source_name,
+                SourceCheckRow.coverage_state == "source_reported_complete",
+                SourceCheckRow.coverage_through.is_not(None),
+            )
+            .order_by(SourceCheckRow.coverage_through.desc())
+            .limit(1)
+        )
+
+    def list_publication_external_ids(self, source_name: str) -> frozenset[str]:
+        values = self.session.scalars(
+            select(PublicationRow.external_id).where(
+                PublicationRow.source_name == source_name,
+                PublicationRow.external_id.is_not(None),
+            )
+        )
+        return frozenset(value for value in values if value is not None)
+
+    def add_watch(self, act_id) -> WatchEntry:
+        existing = self.session.scalar(select(WatchlistRow).where(WatchlistRow.act_id == act_id))
+        if existing:
+            if not existing.enabled:
+                existing.enabled = True
+                self.session.flush()
+            return WatchEntry(id=existing.id, act_id=existing.act_id, enabled=existing.enabled)
+        row = WatchlistRow(id=uuid4(), act_id=act_id, enabled=True)
+        self.session.add(row)
+        self.session.flush()
+        return WatchEntry(id=row.id, act_id=row.act_id)
+
+    def has_publication(self, source_name: str, dedup_key: str) -> bool:
+        return (
+            self.session.scalar(
+                select(PublicationRow.id).where(
+                    PublicationRow.source_name == source_name,
+                    PublicationRow.dedup_key == dedup_key,
+                )
+            )
+            is not None
+        )
+
+    def add_publication(self, publication: dict) -> None:
+        self.session.add(PublicationRow(id=uuid4(), **publication))
+        self.session.flush()
+
+    def add_check(self, check: SourceCheck) -> None:
+        self.session.add(
+            SourceCheckRow(
+                id=check.id,
+                source_name=check.source_name,
+                status=check.status.value,
+                started_at=check.started_at,
+                finished_at=check.finished_at,
+                publication_count=check.publication_count,
+                error_code=check.error_code,
+                error_message=check.error_message,
+                coverage_start=check.coverage_start,
+                coverage_through=check.coverage_through,
+                coverage_state=check.coverage_state,
+                coverage_message=check.coverage_message,
+            )
+        )
+        self.session.flush()
