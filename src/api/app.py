@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 
 from api.errors import register_exception_handlers
+from api.routes.auth import router as auth_router
 from api.routes.documents import router as documents_router
 from api.routes.proposals import router as proposals_router
 from api.routes.publications import router as publications_router
@@ -17,6 +18,7 @@ def create_app(engine) -> FastAPI:
     )
     app.state.engine = engine
     register_exception_handlers(app)
+    app.include_router(auth_router)
     app.include_router(source_checks_router)
     app.include_router(publications_router)
     app.include_router(proposals_router)

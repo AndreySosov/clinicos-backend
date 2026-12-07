@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from uuid import UUID
 
 from fastapi.responses import Response
 from sqlalchemy import select
@@ -59,11 +60,22 @@ def proposal_json(session: Session, proposal: DocumentChangeProposalRow) -> dict
     }
 
 
-def publication_json(publication: PublicationRow) -> dict:
+def publication_json(
+    session: Session,
+    publication: PublicationRow,
+    organization_id: UUID,
+) -> dict:
     metadata = publication.source_metadata
     analysis = metadata.get("change_analysis") or {}
     extraction = metadata.get("text_extraction") or {}
     analysis_error = metadata.get("analysis_error") or {}
+    document_keys = set(
+        session.scalars(
+            select(ClinicDocumentRow.external_key).where(
+                ClinicDocumentRow.organization_id == organization_id
+            )
+        )
+    )
     return {
         "id": str(publication.id),
         "external_id": publication.external_id,
@@ -86,7 +98,11 @@ def publication_json(publication: PublicationRow) -> dict:
         }
         if analysis
         else None,
-        "document_impacts": metadata.get("document_impacts", []),
+        "document_impacts": [
+            impact
+            for impact in metadata.get("document_impacts", [])
+            if impact.get("document_external_key") in document_keys
+        ],
         "text_extraction_status": extraction.get("status"),
         "analysis_error_code": analysis_error.get("code"),
         "proposal_error_code": (metadata.get("document_proposal_error") or {}).get("code"),

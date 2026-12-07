@@ -28,6 +28,9 @@ uv run clinicos db upgrade
 # Добавить синтетическую клинику и нормативный акт для демонстрации.
 uv run clinicos demo seed
 
+# Создать двух пользователей ClinicOS Demo; команда однократно покажет случайные пароли.
+uv run clinicos auth seed-demo-users
+
 # Запустить только backend API на http://127.0.0.1:8000.
 just run
 ```
@@ -44,6 +47,9 @@ docker compose up --build -d
 
 # Добавить демонстрационные данные в PostgreSQL из контейнера backend.
 docker compose exec backend clinicos demo seed
+
+# Создать два демо-аккаунта в ClinicOS Demo; сохраните выведенные пароли.
+docker compose exec backend clinicos auth seed-demo-users
 
 # Посмотреть журнал backend.
 docker compose logs -f backend
@@ -74,6 +80,8 @@ npm run build
 ```
 
 Backend — только API и скачивание файлов, по умолчанию слушает loopback. Он не раздаёт frontend и не формирует HTML. Для PDF-обработки требуются Poppler (`pdftotext`, `pdftoppm`) и Tesseract с языками `rus` и `eng`. Универсальные настройки LLM находятся в корневом `.env`: `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`; для RouterAI задайте `https://routerai.ru/api/v1`. Чтобы выбрать другого OpenAI-совместимого провайдера, меняйте эти значения. Офлайн-тесты не делают сетевых/платных вызовов.
+
+Сессия не истекает автоматически и завершается выходом из аккаунта. Токен хранится только в памяти браузера, поэтому после перезагрузки страницы нужно войти снова. Для демонстрации команда `clinicos auth seed-demo-users` создаёт два аккаунта в `ClinicOS Demo` и однократно выводит пароли в терминал; уже существующие пароли команда не меняет. Существующие на момент миграции документы принадлежат `ClinicOS Demo`.
 
 Для production разместите `../ClinicOS_frontend/dist` на статическом web-сервере и настройте reverse proxy `/api` на backend. Локальный dev proxy Vite предназначен для разработки и не заменяет production-конфигурацию.
 

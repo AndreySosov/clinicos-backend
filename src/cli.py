@@ -1,24 +1,32 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
+import secrets
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from api.authentication import create_password_hash
 from config import get_settings, load_environment
 from regulations.application import check_source, create_watch
 from regulations.clinic_workflow import prepare_proposals_after_source_analysis
 from regulations.infrastructure.document_processing import (
     process_candidate_document,
 )
-from regulations.infrastructure.models import LegalActRow, PublicationRow
+from regulations.infrastructure.models import (
+    LegalActRow,
+    OrganizationRow,
+    PublicationRow,
+    UserRow,
+)
 from regulations.infrastructure.repositories import (
     SourceCheckAlreadyRunning,
     SqlRegulationsRepository,
@@ -67,6 +75,12 @@ def _parser() -> argparse.ArgumentParser:
     demo = commands.add_parser("demo")
     demo_commands = demo.add_subparsers(dest="demo_command", required=True)
     demo_commands.add_parser("seed")
+    auth = commands.add_parser("auth")
+    auth_commands = auth.add_subparsers(dest="auth_command", required=True)
+    owner = auth_commands.add_parser("create-owner")
+    owner.add_argument("--organization-name", required=True)
+    owner.add_argument("--email", required=True)
+    auth_commands.add_parser("seed-demo-users")
     return parser
 
 
@@ -94,6 +108,83 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 session.commit()
                 print(f"demo_data_ready act={act.external_id} document={document.external_key}")
+            return 0
+        if args.area == "auth" and args.auth_command == "create-owner":
+            email = args.email.strip().casefold()
+            if "@" not in email or len(email) > 320:
+                raise ValueError("Укажите корректный email")
+            password = getpass.getpass("Новый пароль (не менее 12 символов): ")
+            confirmation = getpass.getpass("Повторите пароль: ")
+            if password != confirmation:
+                raise ValueError("Пароли не совпадают")
+            password_digest = create_password_hash(password)
+            with Session(engine) as session:
+                organization_name = args.organization_name.strip()
+                if not organization_name:
+                    raise ValueError("Укажите название организации")
+                organization = session.scalar(
+                    select(OrganizationRow).where(OrganizationRow.name == organization_name)
+                )
+                if organization is None:
+                    organization = OrganizationRow(
+                        id=uuid4(),
+                        name=organization_name,
+                        created_at=datetime.now(UTC),
+                    )
+                    session.add(organization)
+                    session.flush()
+                if session.scalar(select(UserRow.id).where(UserRow.email == email)) is not None:
+                    raise ValueError("Пользователь с таким email уже существует")
+                session.add(
+                    UserRow(
+                        id=uuid4(),
+                        organization_id=organization.id,
+                        email=email,
+                        password_hash=password_digest,
+                        is_active=True,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+                session.commit()
+                print(f"owner_created email={email} organization={organization.name}")
+            return 0
+        if args.area == "auth" and args.auth_command == "seed-demo-users":
+            demo_users = ("larisa@demo.clinicos.local", "andrey@demo.clinicos.local")
+            credentials: list[tuple[str, str]] = []
+            with Session(engine) as session:
+                organization = session.scalar(
+                    select(OrganizationRow).where(OrganizationRow.name == "ClinicOS Demo")
+                )
+                if organization is None:
+                    organization = OrganizationRow(
+                        id=uuid4(),
+                        name="ClinicOS Demo",
+                        created_at=datetime.now(UTC),
+                    )
+                    session.add(organization)
+                    session.flush()
+                for email in demo_users:
+                    if session.scalar(select(UserRow.id).where(UserRow.email == email)) is not None:
+                        continue
+                    password = secrets.token_urlsafe(24)
+                    session.add(
+                        UserRow(
+                            id=uuid4(),
+                            organization_id=organization.id,
+                            email=email,
+                            password_hash=create_password_hash(password),
+                            is_active=True,
+                            created_at=datetime.now(UTC),
+                        )
+                    )
+                    credentials.append((email, password))
+                session.commit()
+                print(f"demo_users_organization={organization.name}")
+                for email, password in credentials:
+                    print(f"login={email} password={password}")
+                for email in demo_users:
+                    if not any(created_email == email for created_email, _ in credentials):
+                        print(f"login={email} status=already_exists password_not_reset")
             return 0
         with Session(engine) as session:
             repo = SqlRegulationsRepository(session)

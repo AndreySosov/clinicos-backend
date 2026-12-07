@@ -4,9 +4,10 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy import select
 
+from api.authentication import CurrentPrincipalDep, get_current_principal
 from api.dependencies import ArtifactStoreDep, SessionDep
 from api.presenters import document_json, docx_response
 from api.schemas import DocumentRegulatoryActsRequest
@@ -19,7 +20,11 @@ from regulations.infrastructure.models import (
     WatchlistRow,
 )
 
-router = APIRouter(prefix="/api/documents", tags=["Документы клиники"])
+router = APIRouter(
+    prefix="/api/documents",
+    tags=["Документы клиники"],
+    dependencies=[Depends(get_current_principal)],
+)
 _MAX_UPLOAD_BYTES = 20_000_000
 
 
@@ -29,6 +34,7 @@ def create_document(
     document: Annotated[UploadFile, File()],
     session: SessionDep,
     artifact_store: ArtifactStoreDep,
+    principal: CurrentPrincipalDep,
     regulatory_act_external_ids: Annotated[str, Form()] = "",
 ) -> dict:
     if not document.filename or not document.filename.lower().endswith(".docx"):
@@ -43,6 +49,7 @@ def create_document(
     clinic_document = import_clinic_document(
         session,
         title=title,
+        organization_id=principal.organization_id,
         regulatory_act_external_ids=act_ids,
         docx_bytes=docx_bytes,
         artifact_store=artifact_store,
@@ -67,8 +74,9 @@ def update_document_regulatory_acts(
     document_id: UUID,
     request: DocumentRegulatoryActsRequest,
     session: SessionDep,
+    principal: CurrentPrincipalDep,
 ) -> dict:
-    document = session.get(ClinicDocumentRow, document_id)
+    document = _organization_document(session, document_id, principal.organization_id)
     if document is None:
         raise LookupError("Документ клиники не найден")
     if document.archived_at is not None:
@@ -101,9 +109,12 @@ def update_document_regulatory_acts(
 @router.get("", summary="Список документов клиники")
 def list_documents(
     session: SessionDep,
+    principal: CurrentPrincipalDep,
     include_archived: Annotated[bool, Query()] = False,
 ) -> list[dict]:
-    query = select(ClinicDocumentRow)
+    query = select(ClinicDocumentRow).where(
+        ClinicDocumentRow.organization_id == principal.organization_id
+    )
     if not include_archived:
         query = query.where(ClinicDocumentRow.archived_at.is_(None))
     documents = session.scalars(query.order_by(ClinicDocumentRow.title))
@@ -111,10 +122,12 @@ def list_documents(
 
 
 @router.delete("/{document_id}", summary="Убрать документ из активного списка")
-def archive_document(document_id: UUID, session: SessionDep) -> dict:
-    document = session.get(ClinicDocumentRow, document_id)
-    if document is None:
-        raise LookupError("Документ клиники не найден")
+def archive_document(
+    document_id: UUID,
+    session: SessionDep,
+    principal: CurrentPrincipalDep,
+) -> dict:
+    document = _organization_document(session, document_id, principal.organization_id)
     archived_at = document.archived_at or datetime.now(UTC)
     if document.archived_at is None:
         document.archived_at = archived_at
@@ -133,10 +146,12 @@ def archive_document(document_id: UUID, session: SessionDep) -> dict:
 
 
 @router.post("/{document_id}/restore", summary="Восстановить документ из архива")
-def restore_document(document_id: UUID, session: SessionDep) -> dict:
-    document = session.get(ClinicDocumentRow, document_id)
-    if document is None:
-        raise LookupError("Документ клиники не найден")
+def restore_document(
+    document_id: UUID,
+    session: SessionDep,
+    principal: CurrentPrincipalDep,
+) -> dict:
+    document = _organization_document(session, document_id, principal.organization_id)
     if document.archived_at is not None:
         document.archived_at = None
         session.commit()
@@ -148,9 +163,13 @@ def get_document_docx(
     document_id: UUID,
     version_number: int,
     session: SessionDep,
+    principal: CurrentPrincipalDep,
 ):
     version = session.scalar(
-        select(ClinicDocumentVersionRow).where(
+        select(ClinicDocumentVersionRow)
+        .join(ClinicDocumentRow, ClinicDocumentRow.id == ClinicDocumentVersionRow.document_id)
+        .where(
+            ClinicDocumentRow.organization_id == principal.organization_id,
             ClinicDocumentVersionRow.document_id == document_id,
             ClinicDocumentVersionRow.version_number == version_number,
         )
@@ -165,8 +184,22 @@ def get_document_docx(
 
 
 @router.get("/{document_id}", summary="Карточка документа клиники и версии")
-def get_document(document_id: UUID, session: SessionDep) -> dict:
-    document = session.get(ClinicDocumentRow, document_id)
+def get_document(
+    document_id: UUID,
+    session: SessionDep,
+    principal: CurrentPrincipalDep,
+) -> dict:
+    document = _organization_document(session, document_id, principal.organization_id)
+    return document_json(session, document)
+
+
+def _organization_document(session: SessionDep, document_id: UUID, organization_id: UUID):
+    document = session.scalar(
+        select(ClinicDocumentRow).where(
+            ClinicDocumentRow.id == document_id,
+            ClinicDocumentRow.organization_id == organization_id,
+        )
+    )
     if document is None:
         raise LookupError("Документ клиники не найден")
-    return document_json(session, document)
+    return document

@@ -12,6 +12,13 @@ class SourceCheckRequest(BaseModel):
     through_date: date | None = None
 
 
+class LoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: str
+    password: str
+
+
 class ProposalDecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -24,6 +24,7 @@ from regulations.infrastructure.models import (
     ClinicDocumentVersionRow,
     DocumentChangeProposalRow,
     LegalActRow,
+    OrganizationRow,
     PublicationRow,
     WatchlistRow,
 )
@@ -44,6 +45,7 @@ DEMO_DOCUMENT_TEXT = (
     "До начала обслуживания администратор знакомит потребителя с правилами "
     "оказания платных медицинских услуг и фиксирует факт ознакомления."
 )
+DEFAULT_ORGANIZATION_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 
 class ProposalConflictError(RuntimeError):
@@ -53,6 +55,15 @@ class ProposalConflictError(RuntimeError):
 def seed_demo_data(
     session: Session, artifact_store: FileArtifactStore
 ) -> tuple[LegalActRow, ClinicDocumentRow]:
+    if session.get(OrganizationRow, DEFAULT_ORGANIZATION_ID) is None:
+        session.add(
+            OrganizationRow(
+                id=DEFAULT_ORGANIZATION_ID,
+                name="ClinicOS Demo",
+                created_at=datetime.now(UTC),
+            )
+        )
+        session.flush()
     act = session.scalar(select(LegalActRow).where(LegalActRow.external_id == DEMO_ACT_ID))
     if act is None:
         act = LegalActRow(id=uuid4(), external_id=DEMO_ACT_ID, title=DEMO_ACT_TITLE)
@@ -70,6 +81,7 @@ def seed_demo_data(
     if document is None:
         document = ClinicDocumentRow(
             id=uuid4(),
+            organization_id=DEFAULT_ORGANIZATION_ID,
             external_key=DEMO_DOCUMENT_KEY,
             title=DEMO_DOCUMENT_TITLE,
             topic_tags=["платные медицинские услуги", "договор", "потребитель"],
@@ -110,6 +122,7 @@ def import_clinic_document(
     session: Session,
     *,
     title: str,
+    organization_id: UUID,
     regulatory_act_external_ids: list[str],
     docx_bytes: bytes,
     artifact_store: FileArtifactStore,
@@ -126,6 +139,7 @@ def import_clinic_document(
     artifact_path = artifact_store.put(docx_bytes, digest)
     document = ClinicDocumentRow(
         id=document_id,
+        organization_id=organization_id,
         external_key=generated_key,
         title=title.strip(),
         topic_tags=[],
@@ -152,6 +166,8 @@ def create_document_proposals(
     session: Session,
     publication: PublicationRow,
     artifact_store: FileArtifactStore,
+    *,
+    organization_id: UUID | None = None,
 ) -> list[DocumentChangeProposalRow]:
     metadata = publication.source_metadata
     analysis = metadata.get("change_analysis")
@@ -164,13 +180,12 @@ def create_document_proposals(
     if not source_quotes:
         raise RuntimeError("Анализ не содержит цитат первоисточника")
 
-    documents = list(
-        session.scalars(
-            select(ClinicDocumentRow)
-            .where(ClinicDocumentRow.archived_at.is_(None))
-            .order_by(ClinicDocumentRow.title)
+    documents_query = select(ClinicDocumentRow).where(ClinicDocumentRow.archived_at.is_(None))
+    if organization_id is not None:
+        documents_query = documents_query.where(
+            ClinicDocumentRow.organization_id == organization_id
         )
-    )
+    documents = list(session.scalars(documents_query.order_by(ClinicDocumentRow.title)))
     linked_documents = [
         document
         for document in documents
@@ -446,6 +461,8 @@ def prepare_proposals_after_source_analysis(
     session: Session,
     publication: PublicationRow,
     artifact_store: FileArtifactStore,
+    *,
+    organization_id: UUID | None = None,
 ) -> list[DocumentChangeProposalRow]:
     """Automatically assess linked documents after a successful source analysis."""
     metadata = dict(publication.source_metadata)
@@ -459,7 +476,12 @@ def prepare_proposals_after_source_analysis(
 
     try:
         with session.begin_nested():
-            proposals = create_document_proposals(session, publication, artifact_store)
+            proposals = create_document_proposals(
+                session,
+                publication,
+                artifact_store,
+                organization_id=organization_id,
+            )
     except Exception as exc:
         metadata["document_proposal_error"] = {"code": type(exc).__name__}
         publication.source_metadata = metadata
