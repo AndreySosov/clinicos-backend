@@ -1,0 +1,14 @@
+.git
+.venv
+.uv-cache
+__pycache__
+.pytest_cache
+.ruff_cache
+.env
+.env.*
+!.env.example
+local_tests
+output
+data/*
+!data/fixtures/
+!data/fixtures/**

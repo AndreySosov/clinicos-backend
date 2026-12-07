@@ -19,27 +19,27 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from clinicos import web
-from clinicos.regulations import clinic_workflow
-from clinicos.regulations.clinic_workflow import (
+import main
+from regulations import clinic_workflow
+from regulations.clinic_workflow import (
     DEMO_ACT_ID,
     DEMO_DOCUMENT_TITLE,
     create_document_proposals,
     seed_demo_data,
 )
-from clinicos.regulations.domain import LegalAct
-from clinicos.regulations.infrastructure import document_processing
-from clinicos.regulations.infrastructure.document_processing import (
+from regulations.domain import LegalAct
+from regulations.infrastructure import document_processing
+from regulations.infrastructure.document_processing import (
     process_candidate_document,
 )
-from clinicos.regulations.infrastructure.docx_files import build_demo_docx, extract_docx_text
-from clinicos.regulations.infrastructure.models import (
+from regulations.infrastructure.docx_files import build_demo_docx, extract_docx_text
+from regulations.infrastructure.models import (
     Base,
     ClinicDocumentVersionRow,
     DocumentChangeProposalRow,
     PublicationRow,
 )
-from clinicos.regulations.infrastructure.storage import FileArtifactStore
+from regulations.infrastructure.storage import FileArtifactStore
 
 CASE_659 = "0001202606010083"
 CASE_736_TITLE = (
@@ -114,7 +114,8 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
             )
             proposed_text = before_text + " Дополнение для проверки человеком."
         return {
-            "impact_status": "affected",
+            "change_status": "requires_change",
+            "change_basis_type": "confirmed_contradiction",
             "impact_summary": "Документ регулирует информирование перед платными услугами.",
             "needs_review": True,
             "before_text": before_text,
@@ -125,10 +126,16 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
                 "Правилами по первоисточнику."
             ),
             "source_quote_indexes": [0],
+            "source_fact_indexes": [
+                next(
+                    index
+                    for index, fact in enumerate(payload["source_facts"])
+                    if fact["kind"] == "repealed_provision"
+                )
+            ],
         }
 
     monkeypatch.setattr(clinic_workflow, "openai_compatible_json", deterministic_proposal)
-    monkeypatch.delenv("ROUTERAI_API_KEY", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
 
     with Session(engine) as session:
@@ -187,7 +194,7 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
     port = _unused_port()
     server = uvicorn.Server(
         uvicorn.Config(
-            web.create_app(engine),
+            main.create_app(engine),
             host="127.0.0.1",
             port=port,
             log_level="critical",
@@ -225,6 +232,7 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
         assert publication_api["analysis"]["change_basis"]
         assert publication_api["analysis"]["known_limitations"]
         assert publication_api["document_impacts"][0]["impact_status"] == "affected"
+        assert publication_api["document_impacts"][0]["change_status"] == "requires_change"
         prepared_bytes = _get_bytes(f"{base_url}{api_detail['prepared_docx_url']}")
         prepared_text = extract_docx_text(prepared_bytes)
         assert proposed_text in prepared_text
@@ -341,13 +349,15 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
                 clinic_workflow,
                 "openai_compatible_json",
                 lambda *args, **kwargs: {
-                    "impact_status": "affected",
+                    "change_status": "requires_change",
+                    "change_basis_type": "confirmed_contradiction",
                     "impact_summary": "Тестовая правка требует проверки.",
                     "needs_review": True,
                     "before_text": "a fragment that is not present",
                     "proposed_text": "bad output",
                     "rationale": "no source connection",
                     "source_quote_indexes": [0],
+                    "source_fact_indexes": [0],
                 },
             )
             with pytest.raises(RuntimeError, match="нет в текущей версии документа"):
@@ -383,7 +393,7 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
             )
             assert error_state == "analysis_failed"
             assert error_metadata["analysis_error"]["message"] == (
-                "Set ROUTERAI_API_KEY (or LLM_API_KEY) in .env"
+                "Set LLM_API_KEY in .env"
             )
             source_publication.source_metadata = error_metadata
             source_publication.processing_state = error_state
@@ -402,7 +412,6 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
             f"{base_url}/api/documents",
             {
                 "title": "Загруженный DOCX для проверки",
-                "external_key": f"uploaded-{uuid4()}",
                 "regulatory_act_external_ids": DEMO_ACT_ID,
             },
             "sample.docx",
@@ -411,6 +420,7 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
         assert upload_response.status == 201
         uploaded_document = json.loads(upload_response.read())
         uploaded_id = UUID(uploaded_document["id"])
+        assert uploaded_document["external_key"].startswith("clinic-document-")
         with Session(engine) as session:
             uploaded_version = session.scalar(
                 select(ClinicDocumentVersionRow).where(

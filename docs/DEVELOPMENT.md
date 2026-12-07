@@ -1,25 +1,42 @@
 # Разработка ClinicOS
 
-Корень `ClinicOS` является корнем Python-проекта. React frontend находится в соседнем самостоятельном проекте `../ClinicOS_frontend/`. Python-команды выполняются из корня `ClinicOS`, npm-команды — из `../ClinicOS_frontend/`. Требуются Python 3.12, `uv`, Node.js и npm.
+Корень `ClinicOS` является корнем Python-проекта. React frontend находится в соседнем самостоятельном проекте `../ClinicOS_frontend/`. Python-команды выполняются из корня `ClinicOS`, npm-команды — из `../ClinicOS_frontend/`. Требуются Python 3.14, `uv`, Node.js и npm.
 
 ## Установка и локальный запуск
 
 ```powershell
 # Установить приложение и инструменты разработки из корня ClinicOS.
-uv sync --extra dev
+uv sync --python 3.14 --extra dev
 
 # Создать корневой .env из шаблона, если локальные настройки ещё не заданы.
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 # Создать или обновить локальную схему БД.
-uv run python -m clinicos db upgrade
+uv run clinicos db upgrade
 
 # Добавить синтетическую клинику и нормативный акт для демо.
-uv run python -m clinicos demo seed
+uv run clinicos demo seed
 
 # Запустить backend API в первом окне PowerShell на http://127.0.0.1:8000.
-uv run python -m clinicos serve
+uv run clinicos serve
 ```
+
+## Backend и PostgreSQL через Docker Compose
+
+Из корня проекта:
+
+```powershell
+# Собрать backend, запустить PostgreSQL и автоматически применить миграции.
+docker compose up --build -d
+
+# Добавить синтетические данные для демонстрации.
+docker compose exec backend clinicos demo seed
+
+# Посмотреть журнал backend.
+docker compose logs -f backend
+```
+
+Swagger UI: `http://127.0.0.1:8000/docs`. Compose задаёт backend URL PostgreSQL внутри сети Compose и сохраняет БД и загруженные артефакты в отдельных именованных volumes. Пароль по умолчанию предназначен только для локального запуска; перед развёртыванием в общей среде задайте `POSTGRES_PASSWORD` в `.env`. `docker compose down` не удаляет volumes. Frontend запускается отдельно из `../ClinicOS_frontend/`.
 
 Во втором окне PowerShell, начав из корня `ClinicOS`:
 
@@ -65,14 +82,14 @@ Live-проверка официального источника делает �
 
 ## Миграции
 
-ORM-схема: `src/clinicos/regulations/infrastructure/models.py`. Ревизии: `migrations/versions/`. При необходимости добавить ревизию выполняйте команду из корня `ClinicOS`:
+ORM-схема: `src/regulations/infrastructure/models.py`. Ревизии: `migrations/versions/`. При необходимости добавить ревизию выполняйте команду из корня `ClinicOS`:
 
 ```powershell
 # Создать Alembic ревизию на основе изменений ORM-моделей; результат обязательно просмотреть.
 uv run alembic revision --autogenerate -m "describe_schema_change"
 
 # Применить все миграции к DATABASE_URL из корневого .env.
-uv run python -m clinicos db upgrade
+uv run clinicos db upgrade
 
 # Проверить статус Alembic после миграции.
 uv run alembic current

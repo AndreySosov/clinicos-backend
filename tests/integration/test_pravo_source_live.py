@@ -10,21 +10,20 @@ from dotenv import load_dotenv
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
-from clinicos.regulations.application import check_source, create_watch
-from clinicos.regulations.domain import CheckStatus
-from clinicos.regulations.infrastructure.document_processing import process_candidate_document
-from clinicos.regulations.infrastructure.models import Base, PublicationRow
-from clinicos.regulations.infrastructure.repositories import SqlRegulationsRepository
-from clinicos.regulations.infrastructure.source_pravo import PravoPublicationSource
-from clinicos.regulations.infrastructure.storage import FileArtifactStore
+from config import get_settings
+from regulations.application import check_source, create_watch
+from regulations.domain import CheckStatus
+from regulations.infrastructure.document_processing import process_candidate_document
+from regulations.infrastructure.models import Base, PublicationRow
+from regulations.infrastructure.repositories import SqlRegulationsRepository
+from regulations.infrastructure.source_pravo import PravoPublicationSource
+from regulations.infrastructure.storage import FileArtifactStore
 
 load_dotenv()
 pytestmark = pytest.mark.integration
 LIVE_ENABLED = os.environ.get("CLINICOS_RUN_LIVE_SOURCE") == "1"
-LLM_CONFIGURED = bool(
-    (os.environ.get("ROUTERAI_API_KEY") or os.environ.get("LLM_API_KEY"))
-    and (os.environ.get("ROUTERAI_MODEL") or os.environ.get("LLM_MODEL"))
-)
+LLM_SETTINGS = get_settings()
+LLM_CONFIGURED = bool(LLM_SETTINGS.llm_api_key and LLM_SETTINGS.llm_model)
 CASE_DATE = date(2026, 6, 1)
 CASE_659_ID = "0001202606010083"
 CASE_736_ID = "0001202305120025"

@@ -4,9 +4,9 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from clinicos.regulations.infrastructure.models import Base
-from clinicos.regulations.infrastructure.repositories import SqlRegulationsRepository
-from clinicos.regulations.infrastructure.storage import FileArtifactStore
+from regulations.infrastructure.models import Base
+from regulations.infrastructure.repositories import SqlRegulationsRepository
+from regulations.infrastructure.storage import FileArtifactStore
 
 
 @pytest.fixture

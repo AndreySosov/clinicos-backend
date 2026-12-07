@@ -4,10 +4,10 @@ from pathlib import Path
 
 from sqlalchemy import func, select
 
-from clinicos.regulations.application import check_source, create_watch
-from clinicos.regulations.domain import CheckStatus
-from clinicos.regulations.infrastructure.models import PublicationRow, SourceCheckRow
-from clinicos.regulations.infrastructure.source_fixture import JsonFixtureSource
+from regulations.application import check_source, create_watch
+from regulations.domain import CheckStatus
+from regulations.infrastructure.models import PublicationRow, SourceCheckRow
+from regulations.infrastructure.source_fixture import JsonFixtureSource
 
 
 def write_fixture(path: Path, publications: list[dict]) -> None:

@@ -7,14 +7,14 @@ from urllib.parse import parse_qs, urlsplit
 
 from sqlalchemy import select
 
-from clinicos.regulations.application import check_source, create_watch
-from clinicos.regulations.domain import CheckStatus, LegalAct
-from clinicos.regulations.infrastructure.document_processing import (
+from regulations.application import check_source, create_watch
+from regulations.domain import CheckStatus, LegalAct
+from regulations.infrastructure.document_processing import (
     PdfText,
     process_candidate_document,
 )
-from clinicos.regulations.infrastructure.models import PublicationRow, SourceCheckRow
-from clinicos.regulations.infrastructure.source_pravo import (
+from regulations.infrastructure.models import PublicationRow, SourceCheckRow
+from regulations.infrastructure.source_pravo import (
     BASE_URL,
     PAGE_SIZE,
     ROBOTS_URL,

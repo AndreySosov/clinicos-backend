@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import hashlib
+import shutil
+import subprocess
 from io import BytesIO
+from pathlib import Path
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import pytest
 
-from clinicos.regulations.infrastructure.docx_files import (
+from regulations.infrastructure.docx_files import (
     WORD_NS,
     DocxError,
     build_demo_docx,
     extract_docx_text,
     replace_docx_fragment,
 )
+
+LIVE_DOCX_FIXTURE = Path(__file__).parent / "fixtures" / "docx" / "routerai_live_659_candidate.docx"
+LIBREOFFICE = shutil.which("soffice") or shutil.which("libreoffice")
 
 
 def test_fragment_replacement_preserves_other_text_formatting_and_table():
@@ -66,6 +73,52 @@ def test_fragment_split_across_formatted_runs_is_not_modified():
     with pytest.raises(DocxError, match="разбит"):
         replace_docx_fragment(split_source, "A target phrase.", "New phrase.")
     assert _part(split_source, "word/document.xml") == document
+
+
+@pytest.mark.skipif(LIBREOFFICE is None, reason="LibreOffice is not installed")
+def test_saved_live_docx_opens_saves_and_reopens_in_libreoffice(tmp_path):
+    profile = tmp_path / "lo-profile"
+    profile_uri = profile.as_uri()
+
+    def convert(source: Path, target_format: str, output_dir: Path) -> Path:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        completed = subprocess.run(
+            [
+                LIBREOFFICE,
+                "--headless",
+                f"-env:UserInstallation={profile_uri}",
+                "--convert-to",
+                target_format,
+                "--outdir",
+                str(output_dir),
+                str(source),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        suffix = target_format.split(":", maxsplit=1)[0]
+        result = output_dir / f"{source.stem}.{suffix}"
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+        assert result.is_file(), completed.stderr or completed.stdout
+        return result
+
+    original_bytes = LIVE_DOCX_FIXTURE.read_bytes()
+    original_digest = hashlib.sha256(original_bytes).hexdigest()
+    candidate = tmp_path / LIVE_DOCX_FIXTURE.name
+    candidate.write_bytes(original_bytes)
+
+    odt = convert(candidate, "odt", tmp_path / "odt")
+    resaved_docx = convert(odt, "docx:Office Open XML Text", tmp_path / "resaved")
+    resaved_text = extract_docx_text(resaved_docx.read_bytes())
+    assert "действующими на дату оказания услуг" in resaved_text
+    convert(resaved_docx, "pdf", tmp_path / "reopened")
+    assert hashlib.sha256(LIVE_DOCX_FIXTURE.read_bytes()).hexdigest() == original_digest
+
+    synthetic = tmp_path / "synthetic.docx"
+    synthetic.write_bytes(build_demo_docx("Порядок клиники", "Абзац для совместимости."))
+    convert(synthetic, "pdf", tmp_path / "synthetic-pdf")
 
 
 def _part(docx: bytes, name: str) -> bytes:

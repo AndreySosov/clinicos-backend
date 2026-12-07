@@ -1,0 +1,43 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-clinicos}
+      POSTGRES_USER: ${POSTGRES_USER:-clinicos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-clinicos-local-only}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-clinicos}:${POSTGRES_PASSWORD:-clinicos-local-only}@db:5432/${POSTGRES_DB:-clinicos}"
+      CLINICOS_DATA_DIR: /var/lib/clinicos
+      CLINICOS_FIXTURE_FILE: /app/data/fixtures/publications.json
+      CLINICOS_PDFTOTEXT: /usr/bin/pdftotext
+      CLINICOS_PDFTOPPM: /usr/bin/pdftoppm
+      CLINICOS_TESSERACT: /usr/bin/tesseract
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://routerai.ru/api/v1}
+      LLM_MODEL: ${LLM_MODEL:-}
+    ports:
+      - "127.0.0.1:${CLINICOS_PORT:-8000}:8000"
+    volumes:
+      - clinicos_artifacts:/var/lib/clinicos
+
+volumes:
+  postgres_data:
+  clinicos_artifacts:

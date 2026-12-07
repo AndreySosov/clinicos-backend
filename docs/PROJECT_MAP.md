@@ -6,27 +6,28 @@
 
 | Задача / компонент | Стартовый маршрут | Что уже известно |
 |---|---|---|
-| Реестр актов и watchlist | `src/clinicos/regulations/` | SQLAlchemy модели и хранение |
+| Реестр актов и watchlist | `src/regulations/` | SQLAlchemy модели и хранение |
 | Проверка источника | В `regulations`, поиск `SourceCheck` | Есть журнал проверок |
-| Порт источника | `src/clinicos/regulations/ports.py` | `LegalSourcePort`; fixture и официальный адаптер реализуют один контракт |
-| Fixture-адаптер | `src/clinicos/regulations/infrastructure/source_fixture.py` | Локальные JSON, офлайн |
-| Адаптер официальных публикаций | `src/clinicos/regulations/infrastructure/source_pravo.py` | По-дневный архив `/documents` с пагинацией и сверкой счётчика → неполный отбор кандидатов по реквизитам/органу/тематике → оригинальный PDF; курсор и дедупликация сохранены, анализ кандидатов в `document_processing.py`, результат требует review |
-| PDF/OCR и предварительный анализ связи | `src/clinicos/regulations/infrastructure/document_processing.py` | `pdftotext` → Tesseract fallback (`rus+eng`) → поиск номеров в тексте → OpenAI-compatible JSON-клиент; `ROUTERAI_*` имеет приоритет, `LLM_*` — fallback. Передаются публикация, кандидатные акты, страничный контекст, упоминания и ограничения OCR/охвата; лимит 48 000 символов. Цитаты проверяются по заявленной странице, результат всегда `needs_review`; полного текста изменяемого акта нет. Дополнительно `tests/integration/test_routerai_live.py` — отдельный одинарный opt-in вызов |
-| Документы клиники, предложения и решения | `src/clinicos/regulations/clinic_workflow.py`; DOCX операции — `src/clinicos/regulations/infrastructure/docx_files.py` | В запрос предложения включены текст внутреннего документа и цитаты источника. Структурированный результат включает `impact_status`, пояснение, before/proposed, основание, цитату и `needs_review`; неприменимые/неясные результаты сохраняются в `PublicationRow.source_metadata.document_impacts`, предложение не создаётся. |
+| Порт источника | `src/regulations/ports.py` | `LegalSourcePort`; fixture и официальный адаптер реализуют один контракт |
+| Fixture-адаптер | `src/regulations/infrastructure/source_fixture.py` | Локальные JSON, офлайн |
+| Адаптер официальных публикаций | `src/regulations/infrastructure/source_pravo.py` | По-дневный архив `/documents` с пагинацией и сверкой счётчика → неполный отбор кандидатов по реквизитам/органу/тематике → оригинальный PDF; курсор и дедупликация сохранены, анализ кандидатов в `document_processing.py`, результат требует review |
+| PDF/OCR и предварительный анализ связи | `src/regulations/infrastructure/document_processing.py` | `pdftotext` → Tesseract fallback (`rus+eng`) → поиск номеров в тексте → OpenAI-compatible JSON-клиент; используются универсальные `LLM_*`, текущий Base URL RouterAI. Передаются публикация, кандидатные акты, страничный контекст, упоминания и ограничения OCR/охвата; лимит 48 000 символов. Цитаты проверяются по заявленной странице; `source_facts` содержат процитированные положения, даты и официальные ссылки; историческое сравнение явно помечается неполным, если редакция не предоставлена. |
+| Документы клиники, предложения и решения | `src/regulations/clinic_workflow.py`; DOCX операции — `src/regulations/infrastructure/docx_files.py` | Второй LLM-этап получает полные `source_facts`, цитаты и ограничение исторического сравнения. После успешного анализа новой публикации CLI и HTTP-проверка автоматически оценивают активные связанные документы; pending DOCX-кандидат создаётся только при `requires_change` и подтверждённом основании. `potentially_affected` сохраняется для проверки человеком без кандидата; автоматического утверждения нет. Общая ссылка на действующие правила не признаётся устаревшей. Неопределённые результаты хранятся в `PublicationRow.source_metadata.document_impacts`. |
 | React UI | `../ClinicOS_frontend/src/`, `../ClinicOS_frontend/vite.config.ts` | Отдельный соседний React/TypeScript проект согласования; в dev режиме Vite на `127.0.0.1:5173` проксирует `/api` в backend на `127.0.0.1:8000`. `npm ci` устанавливает зависимости; `npm run build` создаёт bundle в `../ClinicOS_frontend/dist`. |
-| Backend HTTP API | `src/clinicos/api/app.py`, routers в `src/clinicos/api/routes/`; запуск — `src/clinicos/web.py` через `clinicos serve` | FastAPI app factory, отдельные resource routers (publications/proposals/documents/source checks), request schemas, dependencies и exception handlers; OpenAPI в `/openapi.json`, Swagger UI в `/docs`. Сохраняет `/api/...` контракты и выдачу DOCX. Frontend не раздаётся; по умолчанию bind `127.0.0.1`; авторизации нет. |
-| Демо-данные | `clinicos demo seed` в `src/clinicos/__main__.py` | Идемпотентно добавляет № 736 и синтетическую политику клиники без данных пациентов |
-| Офлайн E2E полного решения | `tests/test_offline_e2e.py`, `tests/test_docx_files.py` | Сохранённый PDF № 659 → OCR → детерминированные ответы → HTTP загрузка/скачивание DOCX, утверждение, отклонение и файловая версия; проверки безопасной замены/форматирования; без сетевого LLM-вызова |
-| RouterAI live-проверка | `tests/integration/test_routerai_live.py` | Отдельный `CLINICOS_RUN_ROUTERAI_LIVE=1` включает ровно один вызов анализатора по сохранённому PDF № 659; требует `ROUTERAI_API_KEY` и `ROUTERAI_MODEL`; не запускается в обычном pytest |
+| Backend HTTP API | `src/api/app.py`, routers в `src/api/routes/`; HTTP entry point — `src/main.py`, команда запуска — `uv run clinicos serve` | FastAPI app factory, отдельные resource routers (publications/proposals/documents/source checks), request schemas, dependencies и exception handlers; OpenAPI в `/openapi.json`, Swagger UI в `/docs`. Сохраняет `/api/...` контракты и выдачу DOCX. Frontend не раздаётся; по умолчанию bind `127.0.0.1`; авторизации нет. |
+| Docker Compose | `Dockerfile`, `docker-compose.yml`, `.dockerignore` | Backend на Python 3.14 и PostgreSQL 17; миграции запускаются при старте backend-контейнера, OCR-инструменты включены в образ, БД и артефакты сохраняются в отдельных volumes. |
+| Демо-данные | `clinicos demo seed` в `src/cli.py` | Идемпотентно добавляет № 736 и синтетическую политику клиники без данных пациентов |
+| Офлайн E2E и DOCX-совместимость | `tests/test_offline_e2e.py`, `tests/test_change_review_e2e.py`, `tests/test_docx_files.py`, `tests/fixtures/docx/` | HTTP E2E проверяет общий текст без номера (без предложения) и прямую ссылку на отменённые Правила № 736 (кандидат, accept/reject и версии) на детерминированных ответах; источники № 659 — `tests/fixtures/llm/verified_659_source_analysis.json`. Saved RouterAI replay — `tests/fixtures/llm/routerai_live_659.json`. LibreOffice round-trip пропускается, если LibreOffice недоступен |
+| RouterAI live-проверка | `tests/integration/test_routerai_live.py`; отчёт последнего прогона — `local_tests/reports/routerai-final-659-2026-12-05.md` | Отдельный `CLINICOS_RUN_ROUTERAI_LIVE=1` включает одиночные live-проверки и полный двухэтапный прогон PDF № 659 → синтетический DOCX; требует `LLM_API_KEY` и `LLM_MODEL`; не запускается в обычном pytest. Сценарии и артефакты записываются в `local_tests/reports/` |
 | Публикации и дедупликация | В `regulations`, поиск `Publication` | Есть нормализованное хранение |
 | Неизменяемые снимки | В `regulations` / storage, поиск `sha256` | Content-addressed хранилище |
-| SQLAlchemy | Найти `repository` внутри `src/clinicos` | ORM/репозиторий есть |
+| SQLAlchemy | Найти `repository` внутри `src` | ORM/репозиторий есть |
 | Миграции | `migrations/versions/` | `0001` базовые таблицы, `0002` состояние охвата, `0003` proposals, `0004` пути и SHA-256 DOCX в версиях и предложениях |
-| CLI / запуск | `src/clinicos/__main__.py`, `scripts/register-regulations-task.ps1` | `regulations check --source pravo`; скрипт регистрирует ежедневную задачу Windows Task Scheduler по запросу оператора; PostgreSQL advisory lock не допускает параллельную проверку источника |
+| CLI / запуск | `src/cli.py`, `scripts/register-regulations-task.ps1` | `regulations check --source pravo`; скрипт регистрирует ежедневную задачу Windows Task Scheduler по запросу оператора; PostgreSQL advisory lock не допускает параллельную проверку источника |
 | Тесты источника | `tests/test_pravo_source.py`, `tests/integration/test_pravo_source_live.py`, `tests/integration/test_postgres_regulations.py`, `tests/fixtures/legal_source/` | Офлайн-архивные ответы; live и PostgreSQL — отдельные opt-in проверки; E2E этапов OCR/анализа/решения — `tests/test_offline_e2e.py` |
-| Конфигурация | `src/clinicos/config.py`, `pyproject.toml`, `uv.lock`, `alembic.ini`, `../ClinicOS_frontend/package.json`, `README.md` | Runtime-переменные backend читаются централизованным `Settings`; RouterAI приоритетен, `LLM_*` fallback. FastAPI dependencies получают настроенное хранилище из config; модули приложения напрямую окружение не читают. |
+| Конфигурация | `src/config.py`, `.env.example`, `pyproject.toml`, `uv.lock`, `alembic.ini`, `../ClinicOS_frontend/package.json`, `README.md` | Runtime-переменные backend читаются централизованным `Settings`; LLM-провайдер выбирается универсальными `LLM_*`. FastAPI dependencies получают настроенное хранилище из config; модули приложения напрямую окружение не читают. |
 
-**Не реализовано/не подтверждено:** независимое доказательство полноты публикаций портала и предварительного отбора, автоматическое подтверждение юридических связей, редактирование PDF/универсальная поддержка DOCX, авторизация и изоляция нескольких клиник, реальный запрос LLM-провайдеру. Правка DOCX поддерживает только однозначный непрерывный фрагмент внутри одного `w:t`. OCR № 659 и поиск № 736 реально выполнены; офлайн E2E использует детерминированный ответ, не live-провайдера. Не ищи код прочих компонентов как уже существующий.
+**Не реализовано/не подтверждено:** независимое доказательство полноты публикаций портала и предварительного отбора, автоматическое подтверждение юридических связей, редактирование PDF/универсальная поддержка DOCX, авторизация и изоляция нескольких клиник, полнота исторических редакций и устойчивость качества live-анализа. Реальный двухэтапный вызов RouterAI по № 659 выполнен; он обнаружил связь с № 736, но содержит замечания по цитате, основанию и полноте анализа — см. отчёт выше. Офлайн E2E по-прежнему использует детерминированные ответы. Не ищи код прочих компонентов как уже существующий.
 
 ## Документация
 
@@ -47,31 +48,31 @@
 | Если задача про… | Открыть сначала | Проверить затем |
 |---|---|---|
 | watchlist | его доменные модели/сервис в `regulations` | целевые тесты, repository |
-| официальный источник | `src/clinicos/regulations/ports.py`, `infrastructure/source_pravo.py`, `application.py` | `tests/test_pravo_source.py`; live: `tests/integration/test_pravo_source_live.py`; PostgreSQL: `tests/integration/test_postgres_regulations.py`; исследование: `docs/LEGAL_SOURCE_RESEARCH.md` |
+| официальный источник | `src/regulations/ports.py`, `infrastructure/source_pravo.py`, `application.py` | `tests/test_pravo_source.py`; live: `tests/integration/test_pravo_source_live.py`; PostgreSQL: `tests/integration/test_postgres_regulations.py`; исследование: `docs/LEGAL_SOURCE_RESEARCH.md` |
 | потенциальные связи нормативных актов | `source_pravo.py`, `application.py`, `infrastructure/document_processing.py` | Предварительный отбор неполный; текст извлекается из кандидатов; упоминания ищутся по номеру, локальный LLM сохраняет предложение с проверяемыми цитатами; связь всегда `needs_review`. Ограничения: `docs/LEGAL_SOURCE_RESEARCH.md` |
 | дубликат публикации | publication repository | unique constraints, тест повтора |
 | повреждённый первоисточник | storage и SHA-256 | тест неизменяемости |
 | юридический diff | модели актов/редакций | точные локаторы, нормативная фикстура |
 | новую таблицу | соответствующая ORM-модель | её миграция и DB-тесты |
-| CLI | CLI-файл в `src/clinicos` | вызываемый сервис, CLI-тест |
-| DOCX | `src/clinicos/regulations/infrastructure/docx_files.py`, `clinic_workflow.py` | Ограниченный PoC редактуры; тесты в `tests/test_docx_files.py`, HTTP загрузка/скачивание в `src/clinicos/web.py` |
+| CLI | CLI-файл в `src` | вызываемый сервис, CLI-тест |
+| DOCX | `src/regulations/infrastructure/docx_files.py`, `clinic_workflow.py` | Ограниченный PoC редактуры; тесты в `tests/test_docx_files.py`, HTTP загрузка/скачивание в `src/api/routes/documents.py` |
 
 ## Адресный поиск (PowerShell)
 
 ```powershell
 # Найти файлы модуля regulations (из корня репозитория).
-rg --files src/clinicos/regulations
+rg --files src/regulations
 # Найти порт и запись проверки источника.
-rg -n 'LegalSourcePort|SourceCheck' src/clinicos/regulations
+rg -n 'LegalSourcePort|SourceCheck' src/regulations
 # Найти CLI и точку запуска приложения.
-rg --files src/clinicos -g '__main__.py' -g '*cli*.py'
+rg --files src -g '__main__.py' -g '*cli*.py'
 # Найти тематические тесты backend.
 rg --files tests -g '*regulation*' -g '*source*'
 # Просмотреть изменённые пути.
 git diff --name-only
 ```
 
-Расширяй поиск постепенно: известный файл → подкаталог → модуль → `src/clinicos`. Не начинай с `rg ... .` или рекурсивного чтения всего проекта.
+Расширяй поиск постепенно: известный файл → подкаталог → модуль → `src`. Не начинай с `rg ... .` или рекурсивного чтения всего проекта.
 
 ## Будущие модули (пока только проектируются)
 

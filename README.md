@@ -11,28 +11,47 @@ ClinicOS — демонстрационный продукт для монито
 
 ## Первый запуск на Windows
 
-Нужны Python 3.12, `uv`, Node.js и npm. Frontend и backend запускаются в отдельных окнах PowerShell.
+Нужны Python 3.14, `uv`, Node.js и npm. Frontend и backend запускаются в отдельных окнах PowerShell.
 
 ```powershell
 # Команды Python выполняются из корня ClinicOS, где расположены pyproject.toml и uv.lock.
 
 # Установить приложение и dev-инструменты (pytest, Ruff) в окружение uv.
-uv sync --extra dev
+uv sync --python 3.14 --extra dev
 
 # Создать корневой локальный .env из безопасного шаблона, не перезаписывая существующие настройки.
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 # Применить миграции к DATABASE_URL из .env.
-uv run python -m clinicos db upgrade
+uv run clinicos db upgrade
 
 # Добавить синтетическую клинику и нормативный акт для демонстрации.
-uv run python -m clinicos demo seed
+uv run clinicos demo seed
 
 # Запустить только backend API на http://127.0.0.1:8000.
-uv run python -m clinicos serve
+just run
 ```
 
-HTTP API описано через OpenAPI: Swagger UI доступен по `http://127.0.0.1:8000/docs`, схема — `http://127.0.0.1:8000/openapi.json`. `clinicos serve` запускает FastAPI через Uvicorn; frontend по-прежнему запускается отдельно.
+HTTP API описано через OpenAPI: Swagger UI доступен по `http://127.0.0.1:8000/docs`, схема — `http://127.0.0.1:8000/openapi.json`. `just run` запускает FastAPI через Uvicorn локально; frontend по-прежнему запускается отдельно. Для контейнерного запуска после изменения backend используй `just restart`.
+
+## Запуск backend и PostgreSQL через Docker Compose
+
+Из корня `ClinicOS` выполните:
+
+```powershell
+# Собрать backend-образ, запустить PostgreSQL и backend; миграции применяются при запуске контейнера.
+docker compose up --build -d
+
+# Добавить демонстрационные данные в PostgreSQL из контейнера backend.
+docker compose exec backend clinicos demo seed
+
+# Посмотреть журнал backend.
+docker compose logs -f backend
+```
+
+API будет доступно на `http://127.0.0.1:8000/docs`. Compose использует PostgreSQL с постоянным volume; DOCX и другие артефакты хранятся отдельно в `clinicos_artifacts`. Для локальной демонстрации задан пароль `clinicos-local-only`; перед общим или production-развёртыванием задайте собственный `POSTGRES_PASSWORD` в `.env`. Остановка `docker compose down` сохраняет данные. Frontend остаётся отдельным проектом и запускается по инструкции ниже.
+
+При запуске backend вне Docker база определяется `DATABASE_URL` из корневого `.env`; пример `.env.example` настроен на PostgreSQL по адресу `localhost:5432`.
 
 Во втором окне PowerShell из корня `ClinicOS`:
 
@@ -54,17 +73,17 @@ npm run dev
 npm run build
 ```
 
-Backend — только API и скачивание файлов, по умолчанию слушает loopback. Он не раздаёт frontend и не формирует HTML. Для PDF-обработки требуются Poppler (`pdftotext`, `pdftoppm`) и Tesseract с языками `rus` и `eng`. Текущая конфигурация RouterAI: `ROUTERAI_API_KEY`, `ROUTERAI_BASE_URL`, `ROUTERAI_MODEL` в корневом `.env`. Для другого OpenAI-совместимого провайдера очистите эти значения и используйте `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`. Офлайн-тесты не делают сетевых/платных вызовов.
+Backend — только API и скачивание файлов, по умолчанию слушает loopback. Он не раздаёт frontend и не формирует HTML. Для PDF-обработки требуются Poppler (`pdftotext`, `pdftoppm`) и Tesseract с языками `rus` и `eng`. Универсальные настройки LLM находятся в корневом `.env`: `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`; для RouterAI задайте `https://routerai.ru/api/v1`. Чтобы выбрать другого OpenAI-совместимого провайдера, меняйте эти значения. Офлайн-тесты не делают сетевых/платных вызовов.
 
 Для production разместите `../ClinicOS_frontend/dist` на статическом web-сервере и настройте reverse proxy `/api` на backend. Локальный dev proxy Vite предназначен для разработки и не заменяет production-конфигурацию.
 
 ## Демонстрация
 
-1. Выполните `uv run python -m clinicos demo seed` из корня `ClinicOS`: добавятся watchlist постановления № 736 и синтетическая политика без данных пациентов.
+1. Выполните `uv run clinicos demo seed` из корня `ClinicOS`: добавятся watchlist постановления № 736 и синтетическая политика без данных пациентов.
 2. Откройте frontend на `http://127.0.0.1:5173`. Для проверки источника используйте `POST /api/source-checks` с датами периода.
 3. Проверьте извлечение текста, найденные упоминания, статус анализа и цитаты. Ошибка LLM-конфигурации отображается отдельно.
-4. Подготовьте предложение по документу, проверьте источник и фрагменты «было / предлагается / основание».
-5. Примите или отклоните предложение. Принятие создаст новую версию DOCX, исходная версия останется в истории.
+4. После успешного анализа публикации backend автоматически проверит связанные активные документы и создаст предложения только там, где изменение подтверждено. В очереди проверьте источник и фрагменты «было / предлагается / основание».
+5. Примите или отклоните предложение. Принятие создаст новую версию DOCX, исходная версия останется в истории. Публикация и анализ могут вызвать оплачиваемые запросы LLM; юридическое решение всегда принимает сотрудник.
 
 Правка DOCX ограничена одним точным непрерывным фрагментом в одном Word `w:t`; сложные документы нужно проверить вручную. Источник и анализ требуют проверки сотрудником, автоматического юридического утверждения нет.
 
@@ -101,10 +120,10 @@ npm run build
 Set-Location ..\ClinicOS
 
 # Посмотреть доступные акты watchlist.
-uv run python -m clinicos regulations list
+uv run clinicos regulations list
 
 # Повторно обработать публикации с ошибками извлечения/анализа.
-uv run python -m clinicos regulations review --retry
+uv run clinicos regulations review --retry
 ```
 
 Подробные команды для миграций, интеграционных проверок и источника приведены в [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) и [`docs/LEGAL_SOURCE_RESEARCH.md`](docs/LEGAL_SOURCE_RESEARCH.md).

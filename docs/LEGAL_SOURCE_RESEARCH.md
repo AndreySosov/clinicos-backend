@@ -98,10 +98,10 @@ LLM не нужен для нормализации явной цитаты и �
 # Команды выполняются из корня ClinicOS рядом с pyproject.toml.
 
 # Проверить официальный портал за стандартный период по текущему watchlist; команда делает сетевой запрос.
-uv run python -m clinicos regulations check --source pravo
+uv run clinicos regulations check --source pravo
 
 # Проверить конкретную дату для воспроизводимой демонстрации публикации № 659.
-uv run python -m clinicos regulations check --source pravo --from-date 2026-06-01 --through-date 2026-06-01
+uv run clinicos regulations check --source pravo --from-date 2026-06-01 --through-date 2026-06-01
 
 # Зарегистрировать ежедневную задачу Windows Task Scheduler для текущего пользователя.
 .\scripts\register-regulations-task.ps1 -At '06:00'

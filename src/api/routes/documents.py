@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, File, Form, Query, UploadFile
+from sqlalchemy import select
+
+from api.dependencies import ArtifactStoreDep, SessionDep
+from api.presenters import document_json, docx_response
+from api.schemas import DocumentRegulatoryActsRequest
+from regulations.clinic_workflow import import_clinic_document
+from regulations.infrastructure.models import (
+    ClinicDocumentRow,
+    ClinicDocumentVersionRow,
+    DocumentChangeProposalRow,
+    LegalActRow,
+    WatchlistRow,
+)
+
+router = APIRouter(prefix="/api/documents", tags=["Документы клиники"])
+_MAX_UPLOAD_BYTES = 20_000_000
+
+
+@router.post("", status_code=201, summary="Загрузить исходный DOCX")
+def create_document(
+    title: Annotated[str, Form()],
+    document: Annotated[UploadFile, File()],
+    session: SessionDep,
+    artifact_store: ArtifactStoreDep,
+    regulatory_act_external_ids: Annotated[str, Form()] = "",
+) -> dict:
+    if not document.filename or not document.filename.lower().endswith(".docx"):
+        raise ValueError("Для PoC поддерживается только DOCX")
+    docx_bytes = document.file.read(_MAX_UPLOAD_BYTES + 1)
+    if len(docx_bytes) > _MAX_UPLOAD_BYTES or document.file.read(1):
+        raise ValueError("Размер DOCX превышает 20 МБ")
+    act_ids = [value.strip() for value in regulatory_act_external_ids.split(",") if value.strip()]
+    for act_id in act_ids:
+        if session.scalar(select(LegalActRow.id).where(LegalActRow.external_id == act_id)) is None:
+            raise ValueError(f"Нормативный акт {act_id} отсутствует в реестре")
+    clinic_document = import_clinic_document(
+        session,
+        title=title,
+        regulatory_act_external_ids=act_ids,
+        docx_bytes=docx_bytes,
+        artifact_store=artifact_store,
+    )
+    session.commit()
+    return document_json(session, clinic_document)
+
+
+@router.get("/regulatory-acts", summary="Список отслеживаемых актов для привязки документа")
+def list_regulatory_acts(session: SessionDep) -> list[dict[str, str]]:
+    rows = session.execute(
+        select(LegalActRow.external_id, LegalActRow.title)
+        .join(WatchlistRow, WatchlistRow.act_id == LegalActRow.id)
+        .where(WatchlistRow.enabled.is_(True))
+        .order_by(LegalActRow.title, LegalActRow.external_id)
+    )
+    return [{"external_id": external_id, "title": title} for external_id, title in rows]
+
+
+@router.put("/{document_id}/regulatory-acts", summary="Связать документ с нормативными актами")
+def update_document_regulatory_acts(
+    document_id: UUID,
+    request: DocumentRegulatoryActsRequest,
+    session: SessionDep,
+) -> dict:
+    document = session.get(ClinicDocumentRow, document_id)
+    if document is None:
+        raise LookupError("Документ клиники не найден")
+    if document.archived_at is not None:
+        raise ValueError("Архивный документ нельзя перепривязать")
+
+    selected_ids = list(
+        dict.fromkeys(value.strip() for value in request.regulatory_act_external_ids)
+    )
+    if any(not value for value in selected_ids):
+        raise ValueError("ID нормативного акта не может быть пустым")
+    if selected_ids:
+        enabled_ids = set(
+            session.scalars(
+                select(LegalActRow.external_id)
+                .join(WatchlistRow, WatchlistRow.act_id == LegalActRow.id)
+                .where(
+                    WatchlistRow.enabled.is_(True),
+                    LegalActRow.external_id.in_(selected_ids),
+                )
+            )
+        )
+        if enabled_ids != set(selected_ids):
+            raise ValueError("Выбранный акт отсутствует в списке отслеживаемых нормативных актов")
+
+    document.regulatory_act_external_ids = selected_ids
+    session.commit()
+    return document_json(session, document)
+
+
+@router.get("", summary="Список документов клиники")
+def list_documents(
+    session: SessionDep,
+    include_archived: Annotated[bool, Query()] = False,
+) -> list[dict]:
+    query = select(ClinicDocumentRow)
+    if not include_archived:
+        query = query.where(ClinicDocumentRow.archived_at.is_(None))
+    documents = session.scalars(query.order_by(ClinicDocumentRow.title))
+    return [document_json(session, document, include_versions=False) for document in documents]
+
+
+@router.delete("/{document_id}", summary="Убрать документ из активного списка")
+def archive_document(document_id: UUID, session: SessionDep) -> dict:
+    document = session.get(ClinicDocumentRow, document_id)
+    if document is None:
+        raise LookupError("Документ клиники не найден")
+    archived_at = document.archived_at or datetime.now(UTC)
+    if document.archived_at is None:
+        document.archived_at = archived_at
+    pending_proposals = session.scalars(
+        select(DocumentChangeProposalRow).where(
+            DocumentChangeProposalRow.document_id == document.id,
+            DocumentChangeProposalRow.status == "pending",
+        )
+    )
+    for proposal in pending_proposals:
+        proposal.status = "withdrawn"
+        proposal.decided_at = archived_at
+        proposal.decision_note = "Снято с рассмотрения: документ перемещён в архив."
+    session.commit()
+    return document_json(session, document, include_versions=False)
+
+
+@router.post("/{document_id}/restore", summary="Восстановить документ из архива")
+def restore_document(document_id: UUID, session: SessionDep) -> dict:
+    document = session.get(ClinicDocumentRow, document_id)
+    if document is None:
+        raise LookupError("Документ клиники не найден")
+    if document.archived_at is not None:
+        document.archived_at = None
+        session.commit()
+    return document_json(session, document, include_versions=False)
+
+
+@router.get("/{document_id}/versions/{version_number}/docx", summary="Скачать версию DOCX")
+def get_document_docx(
+    document_id: UUID,
+    version_number: int,
+    session: SessionDep,
+):
+    version = session.scalar(
+        select(ClinicDocumentVersionRow).where(
+            ClinicDocumentVersionRow.document_id == document_id,
+            ClinicDocumentVersionRow.version_number == version_number,
+        )
+    )
+    if version is None or not version.docx_path:
+        raise LookupError("DOCX этой версии не найден")
+    return docx_response(
+        version.docx_path,
+        version.docx_sha256,
+        f"ClinicOS-version-{version_number}.docx",
+    )
+
+
+@router.get("/{document_id}", summary="Карточка документа клиники и версии")
+def get_document(document_id: UUID, session: SessionDep) -> dict:
+    document = session.get(ClinicDocumentRow, document_id)
+    if document is None:
+        raise LookupError("Документ клиники не найден")
+    return document_json(session, document)

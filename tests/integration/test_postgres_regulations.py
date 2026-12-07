@@ -12,8 +12,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from clinicos.regulations.infrastructure.models import PublicationRow
-from clinicos.regulations.infrastructure.repositories import (
+from regulations.infrastructure.models import PublicationRow
+from regulations.infrastructure.repositories import (
     SourceCheckAlreadyRunning,
     source_check_connection,
 )

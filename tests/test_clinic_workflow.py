@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -8,8 +9,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-from clinicos.regulations import clinic_workflow
-from clinicos.regulations.clinic_workflow import (
+from regulations import clinic_workflow
+from regulations.clinic_workflow import (
     DEMO_ACT_ID,
     DEMO_DOCUMENT_TEXT,
     ProposalConflictError,
@@ -17,17 +18,23 @@ from clinicos.regulations.clinic_workflow import (
     decide_document_proposal,
     seed_demo_data,
 )
-from clinicos.regulations.infrastructure.docx_files import extract_docx_text
-from clinicos.regulations.infrastructure.models import (
+from regulations.infrastructure import document_processing
+from regulations.infrastructure.docx_files import extract_docx_text
+from regulations.infrastructure.models import (
     ClinicDocumentRow,
     ClinicDocumentVersionRow,
     DocumentChangeProposalRow,
     PublicationRow,
 )
 
+LIVE_659_FIXTURE = Path(__file__).parent / "fixtures" / "llm" / "routerai_live_659.json"
+
 
 def _publication(session):
-    quote = "изменения вносятся в постановление Правительства РФ от 11 мая 2023 г. № 736"
+    quote = (
+        "2. Правила предоставления медицинскими организациями платных медицинских услуг, "
+        "утвержденные указанным постановлением, признать утратившими силу."
+    )
     row = PublicationRow(
         id=uuid4(),
         source_name="pravo_rss",
@@ -50,6 +57,17 @@ def _publication(session):
                 "affected_act_title": "Постановление Правительства РФ № 736",
                 "change_nature": "amendment",
                 "summary": "Изменяется порядок оказания платных услуг.",
+                "change_basis": "Пункт 2 приложения прямо отменяет утверждённые Правила.",
+                "source_facts": [
+                    {
+                        "kind": "repealed_provision",
+                        "fact": "В цитате прямо указано признание Правил утратившими силу.",
+                        "quote": quote,
+                        "page": 18,
+                        "publication_url": "http://publication.pravo.gov.ru/document/0001202606010083",
+                    }
+                ],
+                "historical_comparison": {"complete": False},
                 "status": "needs_review",
                 "publication_url": "http://publication.pravo.gov.ru/document/0001202606010083",
                 "source_quotes": [
@@ -69,7 +87,8 @@ def _publication(session):
 
 def _proposal_result():
     return {
-        "impact_status": "affected",
+        "change_status": "requires_change",
+        "change_basis_type": "confirmed_contradiction",
         "impact_summary": "Документ описывает процесс, изменённый нормативным актом.",
         "needs_review": True,
         "before_text": (
@@ -86,6 +105,7 @@ def _proposal_result():
             "актуальную форму договора по первоисточнику."
         ),
         "source_quote_indexes": [0],
+        "source_fact_indexes": [0],
     }
 
 
@@ -112,7 +132,9 @@ def test_seeded_document_proposal_accepts_into_new_immutable_version(runtime, mo
     assert calls[0]["document_text"]
     assert calls[0]["source_quotes"][0]["publication_url"].endswith(publication.external_id)
     assert calls[0]["known_limitations"]
-    assert publication.source_metadata["document_impacts"][0]["impact_status"] == "affected"
+    impact = publication.source_metadata["document_impacts"][0]
+    assert impact["impact_status"] == "affected"
+    assert impact["change_status"] == "requires_change"
     assert create_document_proposals(session, publication, artifact_store)[0].id == proposal.id
     assert len(calls) == 1
 
@@ -194,6 +216,85 @@ def test_model_can_report_no_applicable_change_without_creating_proposal(runtime
     assert create_document_proposals(session, publication, artifact_store) == []
     assert publication.source_metadata["document_impacts"][0]["impact_status"] == "not_affected"
     assert publication.source_metadata["document_impacts"][0]["needs_review"] is True
+
+
+def test_saved_routerai_general_rules_reference_is_only_potentially_affected(
+    runtime, monkeypatch
+):
+    fixture = json.loads(LIVE_659_FIXTURE.read_text(encoding="utf-8"))
+    session, _, artifact_store = runtime
+    _, document = seed_demo_data(session, artifact_store)
+    publication = _publication(session)
+    monkeypatch.setattr(
+        document_processing,
+        "openai_compatible_json",
+        lambda system, payload: fixture["analysis_response"],
+    )
+    analysis = document_processing.analyze_with_llm(
+        publication_title=fixture["publication"]["title"],
+        publication_url=fixture["publication"]["url"],
+        publication_id=fixture["publication"]["id"],
+        candidate_acts=fixture["candidate_acts"],
+        text=fixture["ocr_text"],
+        mentions=fixture["detected_number_mentions"],
+        known_limitations=fixture["known_limitations"],
+    )
+    publication.source_metadata = {
+        **publication.source_metadata,
+        "change_analysis": analysis,
+    }
+    second_stage_payloads = []
+
+    def replay_saved_proposal(system, payload):
+        second_stage_payloads.append(payload)
+        return fixture["proposal_response"]
+
+    monkeypatch.setattr(clinic_workflow, "openai_compatible_json", replay_saved_proposal)
+    base_version = session.scalar(
+        select(ClinicDocumentVersionRow).where(
+            ClinicDocumentVersionRow.document_id == document.id
+        )
+    )
+    original_docx = Path(base_version.docx_path).read_bytes()
+    original_digest = hashlib.sha256(original_docx).hexdigest()
+
+    assert "№ 736" not in base_version.content
+    assert create_document_proposals(session, publication, artifact_store) == []
+
+    impact = publication.source_metadata["document_impacts"][0]
+    assert impact["impact_status"] == "affected"
+    assert impact["change_status"] == "potentially_affected"
+    assert impact["needs_review"] is True
+    assert "не доказывает, что эта общая формулировка устарела" in impact["impact_summary"]
+    forwarded_facts = second_stage_payloads[0]["source_facts"]
+    assert forwarded_facts == analysis["source_facts"]
+    assert {fact.get("date") for fact in forwarded_facts} >= {"2026-09-01", "2031-09-01"}
+    assert second_stage_payloads[0]["historical_comparison"]["complete"] is False
+    assert Path(base_version.docx_path).read_bytes() == original_docx
+    assert hashlib.sha256(Path(base_version.docx_path).read_bytes()).hexdigest() == original_digest
+    assert (
+        session.scalar(
+            select(DocumentChangeProposalRow).where(
+                DocumentChangeProposalRow.publication_id == publication.id
+            )
+        )
+        is None
+    )
+
+
+def test_general_rule_reference_cannot_qualify_as_explicit_obsolete_citation(runtime, monkeypatch):
+    session, _, artifact_store = runtime
+    seed_demo_data(session, artifact_store)
+    publication = _publication(session)
+    result = _proposal_result()
+    result["change_basis_type"] = "explicit_repealed_reference"
+    monkeypatch.setattr(clinic_workflow, "openai_compatible_json", lambda system, payload: result)
+
+    assert create_document_proposals(session, publication, artifact_store) == []
+    impact = publication.source_metadata["document_impacts"][0]
+    assert impact["impact_status"] == "affected"
+    assert impact["change_status"] == "potentially_affected"
+    assert "прямой ссылки" in impact["impact_summary"]
 
 
 def test_missing_prepared_file_does_not_create_approved_version(runtime, monkeypatch):
