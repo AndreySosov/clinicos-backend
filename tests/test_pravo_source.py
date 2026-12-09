@@ -220,6 +220,37 @@ def test_archive_pagination_reconciles_source_total(runtime):
     assert PAGE_SIZE == 200
 
 
+def test_official_empty_archive_day_is_a_complete_zero_result():
+    empty_day = (FIXTURES / "archive_empty_day.html").read_bytes()
+    robots = (FIXTURES / "robots.txt").read_bytes()
+    requested_listing = []
+
+    def empty_day_response(url: str, limit: int) -> HttpResponse:
+        parts = urlsplit(url)
+        if url == ROBOTS_URL:
+            body, content_type = robots, "text/plain"
+        elif parts.path == "/documents":
+            query = parse_qs(parts.query)
+            assert query.get("date") == ["07.06.2026"]
+            requested_listing.append(url)
+            body, content_type = empty_day, "text/html"
+        else:
+            raise AssertionError(f"Unexpected source request: {url}")
+        assert len(body) <= limit
+        return HttpResponse(body, content_type, url)
+
+    batch = PravoPublicationSource(fetcher=empty_day_response).fetch_publications(
+        from_date=date(2026, 6, 7),
+        through_date=date(2026, 6, 7),
+    )
+
+    assert len(requested_listing) == 1
+    assert batch.publications == ()
+    assert batch.coverage_state == "source_reported_complete"
+    assert batch.coverage_start == date(2026, 6, 7)
+    assert batch.coverage_through == date(2026, 6, 7)
+
+
 def test_backfill_replays_overlap_after_missed_runs_without_duplicates(runtime):
     session, repository, artifact_store = runtime
     _watch_act(repository, _act_736())

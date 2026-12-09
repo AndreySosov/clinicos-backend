@@ -77,6 +77,7 @@ _AUTHORITY_WORDS = {
     "федерац",
 }
 _SUMMARY = re.compile(r"Показаны на странице:\s*с\s*(\d+)\s*по\s*(\d+)\s*из\s*(\d+)")
+_EMPTY_ARCHIVE = re.compile(r"\bДокументы\s+не\s+найдены\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -397,6 +398,8 @@ def _parse_archive_page(body: bytes) -> _ArchivePage:
     visible_text = " ".join(" ".join(parser.text_parts).split())
     match = _SUMMARY.search(visible_text)
     if not match:
+        if not parser.items and _EMPTY_ARCHIVE.search(visible_text):
+            return _ArchivePage((), 0, 0, 0)
         raise SourceFormatError("Official archive page has no pagination total")
     first_index, last_index, total_count = (int(value) for value in match.groups())
     if total_count == 0:

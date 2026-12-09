@@ -26,12 +26,15 @@ from regulations import clinic_workflow
 from regulations.infrastructure import document_processing
 from regulations.infrastructure.docx_files import extract_docx_text
 from regulations.infrastructure.models import (
+    AuthSessionRow,
     Base,
     ClinicDocumentRow,
     ClinicDocumentVersionRow,
     DocumentChangeProposalRow,
     LegalActRow,
+    OrganizationRow,
     PublicationRow,
+    UserRow,
     WatchlistRow,
 )
 from regulations.infrastructure.storage import FileArtifactStore
@@ -131,7 +134,37 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
     Base.metadata.create_all(engine)
     artifact_store = FileArtifactStore(tmp_path / "data" / "artifacts")
     stored_pdf = artifact_store.put(source_bytes, source_hash)
+    access_token = "clinic-change-review-e2e-token"
+    organization_id = uuid4()
+    user_id = uuid4()
     with Session(engine) as session:
+        session.add(
+            OrganizationRow(
+                id=organization_id,
+                name="ClinicOS E2E",
+                created_at=datetime.now(UTC),
+            )
+        )
+        session.add(
+            UserRow(
+                id=user_id,
+                organization_id=organization_id,
+                email="e2e@clinicos.test",
+                password_hash="unused-in-bearer-session-test",
+                is_active=True,
+                created_at=datetime.now(UTC),
+            )
+        )
+        session.add(
+            AuthSessionRow(
+                id=uuid4(),
+                user_id=user_id,
+                token_sha256=hashlib.sha256(access_token.encode("utf-8")).hexdigest(),
+                expires_at=None,
+                revoked_at=None,
+                created_at=datetime.now(UTC),
+            )
+        )
         act = LegalActRow(id=uuid4(), external_id=ACT_ID, title=ACT_TITLE)
         session.add(act)
         session.flush()
@@ -153,6 +186,7 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
             processing_state="needs_review",
             source_metadata={
                 "official_title": "Постановление Правительства РФ от 30.05.2026 № 659",
+                "analysis_status": "completed",
                 "change_analysis": analysis,
                 "prefilter_scope": "incomplete",
             },
@@ -208,7 +242,7 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
     originals: dict[str, bytes] = {}
     ids: dict[str, str] = {}
     external_keys: dict[str, str] = {}
-    with _LocalApiClient(main.create_app(engine)) as client:
+    with _LocalApiClient(main.create_app(engine), access_token) as client:
         available_acts_response = client.get("/api/documents/regulatory-acts")
         assert available_acts_response.status_code == 200
         available_acts = available_acts_response.json()
@@ -478,7 +512,8 @@ class _ApiResponse:
 
 
 class _LocalApiClient:
-    def __init__(self, app):
+    def __init__(self, app, access_token: str):
+        self.access_token = access_token
         self.port = _unused_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.server = uvicorn.Server(
@@ -533,8 +568,8 @@ class _LocalApiClient:
         )
         return self._send(request)
 
-    @staticmethod
-    def _send(request) -> _ApiResponse:
+    def _send(self, request) -> _ApiResponse:
+        request.add_header("Authorization", f"Bearer {self.access_token}")
         try:
             with urlrequest.urlopen(request, timeout=10) as response:
                 return _ApiResponse(response.status, response.read())

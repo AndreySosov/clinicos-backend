@@ -487,6 +487,10 @@ def prepare_proposals_after_source_analysis(
         publication.source_metadata = metadata
         return []
 
+    # create_document_proposals persists document_impacts on the publication.
+    # Reload that updated JSON before clearing a previous error, or this wrapper
+    # would overwrite and discard the impact results it just produced.
+    metadata = dict(publication.source_metadata)
     metadata.pop("document_proposal_error", None)
     publication.source_metadata = metadata
     return proposals
