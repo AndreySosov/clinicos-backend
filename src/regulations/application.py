@@ -27,6 +27,7 @@ def check_source(
     through_date: date | None = None,
     candidate_processor=None,
     publication_handler: Callable[[UUID], None] | None = None,
+    record_check: bool = True,
 ) -> CheckResult:
     started = datetime.now(UTC)
     check_id = uuid4()
@@ -141,7 +142,8 @@ def check_source(
             error_message=str(exc)[:1000],
             coverage_state="unavailable",
         )
-    repository.add_check(result)
+    if record_check:
+        repository.add_check(result)
     return CheckResult(
         id=result.id,
         status=result.status,
@@ -151,4 +153,6 @@ def check_source(
         coverage_through=result.coverage_through,
         coverage_state=result.coverage_state,
         coverage_message=result.coverage_message,
+        requested_from=from_date,
+        requested_through=through_date,
     )

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from api.errors import register_exception_handlers
@@ -8,13 +11,29 @@ from api.routes.documents import router as documents_router
 from api.routes.proposals import router as proposals_router
 from api.routes.publications import router as publications_router
 from api.routes.source_checks import router as source_checks_router
+from api.routes.source_checks import run_source_check_job, running_source_check_ids
+from config import get_settings
+from regulations.infrastructure.storage import FileArtifactStore
 
 
 def create_app(engine) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.source_check_tasks = set()
+        artifact_store = FileArtifactStore(get_settings().data_dir / "artifacts")
+        for check_id in running_source_check_ids(engine):
+            task = asyncio.create_task(
+                asyncio.to_thread(run_source_check_job, engine, artifact_store, check_id)
+            )
+            app.state.source_check_tasks.add(task)
+            task.add_done_callback(app.state.source_check_tasks.discard)
+        yield
+
     app = FastAPI(
         title="ClinicOS API",
         version="0.1.0",
         description="API для мониторинга нормативных публикаций и проверки изменений человеком.",
+        lifespan=lifespan,
     )
     app.state.engine = engine
     register_exception_handlers(app)

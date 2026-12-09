@@ -7,7 +7,7 @@
 | Задача / компонент | Стартовый маршрут | Что уже известно |
 |---|---|---|
 | Реестр актов и watchlist | `src/regulations/` | SQLAlchemy модели и хранение |
-| Проверка источника | В `regulations`, поиск `SourceCheck` | Есть журнал проверок |
+| Проверка источника | `src/api/routes/source_checks.py`, `src/regulations/application.py`, `SourceCheckRow` | HTTP-запуск возвращает ID фоновой задачи; период обрабатывается по дням с фиксацией прогресса; GET по ID возвращает статус; незавершённые проверки возобновляются после перезапуска |
 | Порт источника | `src/regulations/ports.py` | `LegalSourcePort`; fixture и официальный адаптер реализуют один контракт |
 | Fixture-адаптер | `src/regulations/infrastructure/source_fixture.py` | Локальные JSON, офлайн |
 | Адаптер официальных публикаций | `src/regulations/infrastructure/source_pravo.py` | По-дневный архив `/documents` с пагинацией и сверкой счётчика → неполный отбор кандидатов по реквизитам/органу/тематике → оригинальный PDF; курсор и дедупликация сохранены, анализ кандидатов в `document_processing.py`, результат требует review |
@@ -23,7 +23,7 @@
 | Публикации и дедупликация | В `regulations`, поиск `Publication` | Есть нормализованное хранение |
 | Неизменяемые снимки | В `regulations` / storage, поиск `sha256` | Content-addressed хранилище |
 | SQLAlchemy | Найти `repository` внутри `src` | ORM/репозиторий есть |
-| Миграции | `migrations/versions/` | `0001` базовые таблицы, `0002` состояние охвата, `0003` proposals, `0004` пути и SHA-256 DOCX, `0005` архив, `0006` пользователи/организации и принадлежность документов |
+| Миграции | `migrations/versions/` | `0001` базовые таблицы, `0002` состояние охвата, `0003` proposals, `0004` пути и SHA-256 DOCX, `0005` архив, `0006` пользователи/организации, `0007` неистекающие сессии, `0008` диапазон и возобновляемый прогресс source checks |
 | CLI / запуск | `src/cli.py`, `scripts/register-regulations-task.ps1` | `regulations check --source pravo`; скрипт регистрирует ежедневную задачу Windows Task Scheduler по запросу оператора; PostgreSQL advisory lock не допускает параллельную проверку источника |
 | Тесты источника | `tests/test_pravo_source.py`, `tests/integration/test_pravo_source_live.py`, `tests/integration/test_postgres_regulations.py`, `tests/fixtures/legal_source/` | Офлайн-архивные ответы; live и PostgreSQL — отдельные opt-in проверки; E2E этапов OCR/анализа/решения — `tests/test_offline_e2e.py` |
 | Конфигурация | `src/config.py`, `.env.example`, `pyproject.toml`, `uv.lock`, `alembic.ini`, `../ClinicOS_frontend/package.json`, `README.md` | Runtime-переменные backend читаются централизованным `Settings`; LLM-провайдер выбирается универсальными `LLM_*`. FastAPI dependencies получают настроенное хранилище из config; модули приложения напрямую окружение не читают. |

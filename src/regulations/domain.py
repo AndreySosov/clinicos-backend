@@ -81,6 +81,9 @@ class SourceCheck(StrictModel):
     coverage_through: date | None = None
     coverage_state: str = "not_reported"
     coverage_message: str | None = None
+    requested_from: date | None = None
+    requested_through: date | None = None
+    processed_through: date | None = None
 
 
 class Publication(StrictModel):
@@ -109,3 +112,6 @@ class CheckResult(StrictModel):
     coverage_through: date | None = None
     coverage_state: str = "not_reported"
     coverage_message: str | None = None
+    requested_from: date | None = None
+    requested_through: date | None = None
+    processed_through: date | None = None

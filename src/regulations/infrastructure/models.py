@@ -9,10 +9,12 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import Uuid
@@ -73,6 +75,15 @@ class AuthSessionRow(Base):
 
 class SourceCheckRow(Base):
     __tablename__ = "regulation_source_checks"
+    __table_args__ = (
+        Index(
+            "uq_regulation_source_checks_one_running",
+            "source_name",
+            unique=True,
+            postgresql_where=text("status = 'running'"),
+            sqlite_where=text("status = 'running'"),
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     source_name: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -86,6 +97,9 @@ class SourceCheckRow(Base):
     coverage_through: Mapped[date | None] = mapped_column(Date)
     coverage_state: Mapped[str] = mapped_column(String(40), nullable=False, default="not_reported")
     coverage_message: Mapped[str | None] = mapped_column(String(1000))
+    requested_from: Mapped[date | None] = mapped_column(Date)
+    requested_through: Mapped[date | None] = mapped_column(Date)
+    processed_through: Mapped[date | None] = mapped_column(Date)
 
 
 class PublicationRow(Base):

@@ -37,13 +37,21 @@ def test_alembic_upgrade_creates_regulations_and_review_tables(tmp_path: Path):
         "clinic_documents",
         "clinic_document_versions",
         "document_change_proposals",
+        "organizations",
+        "users",
+        "auth_sessions",
     }
     assert {
         "coverage_start",
         "coverage_through",
         "coverage_state",
         "coverage_message",
+        "requested_from",
+        "requested_through",
+        "processed_through",
     } <= check_columns
+    check_indexes = {index["name"] for index in inspector.get_indexes("regulation_source_checks")}
+    assert "uq_regulation_source_checks_one_running" in check_indexes
     assert "uq_publication_source_dedup" in unique_names
     assert "uq_publication_source_external_id" in unique_names
     assert {"docx_path", "docx_sha256"} <= version_columns

@@ -1,21 +1,33 @@
 from __future__ import annotations
 
-from uuid import UUID
+import time
+from datetime import UTC, date, datetime, timedelta
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from api.authentication import get_current_principal
 from api.dependencies import ArtifactStoreDep, SessionDep
 from api.schemas import SourceCheckRequest
 from regulations.application import check_source
 from regulations.clinic_workflow import prepare_proposals_after_source_analysis
+from regulations.domain import CheckStatus
 from regulations.infrastructure.document_processing import process_candidate_document
-from regulations.infrastructure.models import PublicationRow
+from regulations.infrastructure.models import PublicationRow, SourceCheckRow
 from regulations.infrastructure.repositories import (
+    SourceCheckAlreadyRunning,
     SqlRegulationsRepository,
     source_check_connection,
 )
-from regulations.infrastructure.source_pravo import PravoPublicationSource
+from regulations.infrastructure.source_pravo import (
+    INITIAL_LOOKBACK_DAYS,
+    MOSCOW_TZ,
+    PravoPublicationSource,
+)
+from regulations.infrastructure.storage import FileArtifactStore
 
 router = APIRouter(
     prefix="/api/source-checks",
@@ -24,30 +36,251 @@ router = APIRouter(
 )
 
 
-@router.post("", status_code=201, summary="Запустить проверку официального источника")
+def _serialize_check(check: SourceCheckRow) -> dict:
+    return {
+        "id": str(check.id),
+        "status": check.status,
+        "publication_count": check.publication_count,
+        "error_message": check.error_message,
+        "error_code": check.error_code,
+        "coverage_start": check.coverage_start.isoformat() if check.coverage_start else None,
+        "coverage_through": (
+            check.coverage_through.isoformat() if check.coverage_through else None
+        ),
+        "coverage_state": check.coverage_state,
+        "coverage_message": check.coverage_message,
+        "requested_from": check.requested_from.isoformat() if check.requested_from else None,
+        "requested_through": (
+            check.requested_through.isoformat() if check.requested_through else None
+        ),
+        "processed_through": (
+            check.processed_through.isoformat() if check.processed_through else None
+        ),
+        "started_at": check.started_at.isoformat(),
+        "finished_at": check.finished_at.isoformat() if check.finished_at else None,
+    }
+
+
+def _resolve_range(
+    session: Session, source: PravoPublicationSource, payload: SourceCheckRequest
+) -> tuple[date, date]:
+    today = datetime.now(UTC).astimezone(MOSCOW_TZ).date()
+    through = payload.through_date or today
+    if through > today:
+        raise HTTPException(status_code=422, detail="Дата окончания не может быть в будущем")
+    if payload.from_date is not None:
+        start = payload.from_date
+    else:
+        last_coverage = SqlRegulationsRepository(session).last_coverage_through(source.name)
+        start = (
+            last_coverage - timedelta(days=1)
+            if last_coverage is not None
+            else today - timedelta(days=INITIAL_LOOKBACK_DAYS - 1)
+        )
+    if start > through:
+        raise HTTPException(status_code=422, detail="Дата начала позже даты окончания")
+    return start, through
+
+
+def _fail_check(engine, check_id: UUID, error: Exception) -> None:
+    with Session(engine) as session:
+        row = session.get(SourceCheckRow, check_id)
+        if row is None or row.status != CheckStatus.RUNNING.value:
+            return
+        row.status = CheckStatus.FAILED.value
+        row.finished_at = datetime.now(UTC)
+        row.error_code = type(error).__name__
+        row.error_message = str(error)[:1000]
+        row.coverage_state = "unavailable"
+        session.commit()
+
+
+def run_source_check_job(engine, artifact_store: FileArtifactStore, check_id: UUID) -> None:
+    """Process a persisted request one archive day at a time and commit each day."""
+    source = PravoPublicationSource()
+    try:
+        # A second API process may discover the same persisted job on startup.
+        # Wait for the process holding the source lock, then resume from its cursor.
+        while True:
+            try:
+                with source_check_connection(engine, source.name):
+                    _process_locked_job(engine, artifact_store, source, check_id)
+                return
+            except SourceCheckAlreadyRunning:
+                with Session(engine) as session:
+                    row = session.get(SourceCheckRow, check_id)
+                    if row is None or row.status != CheckStatus.RUNNING.value:
+                        return
+                time.sleep(5)
+    except Exception as exc:
+        _fail_check(engine, check_id, exc)
+
+
+def _process_locked_job(engine, artifact_store, source, check_id: UUID) -> None:
+    while True:
+        with Session(engine) as session:
+            row = session.get(SourceCheckRow, check_id)
+            if row is None or row.status != CheckStatus.RUNNING.value:
+                return
+            if row.requested_from is None or row.requested_through is None:
+                raise ValueError("У проверки не сохранён запрошенный период")
+            next_day = (
+                row.processed_through + timedelta(days=1)
+                if row.processed_through is not None
+                else row.requested_from
+            )
+            if next_day > row.requested_through:
+                row.status = (
+                    CheckStatus.PUBLICATIONS_FOUND.value
+                    if row.publication_count
+                    else CheckStatus.CHECKED_NO_CHANGES.value
+                )
+                row.finished_at = datetime.now(UTC)
+                session.commit()
+                return
+
+            row.coverage_message = f"Обрабатывается архив за {next_day.isoformat()}."
+            session.commit()
+
+            repository = SqlRegulationsRepository(session)
+
+            def prepare_linked_documents(publication_id: UUID) -> None:
+                publication = session.get(PublicationRow, publication_id)
+                if publication is not None:
+                    prepare_proposals_after_source_analysis(session, publication, artifact_store)
+
+            result = check_source(
+                repository,
+                source,
+                artifact_store,
+                from_date=next_day,
+                through_date=next_day,
+                candidate_processor=process_candidate_document,
+                publication_handler=prepare_linked_documents,
+                record_check=False,
+            )
+            row = session.get(SourceCheckRow, check_id)
+            if row is None:
+                return
+            row.publication_count += result.publication_count
+            row.coverage_message = result.coverage_message
+            if result.status == CheckStatus.FAILED:
+                row.status = CheckStatus.FAILED.value
+                row.finished_at = datetime.now(UTC)
+                row.error_message = result.error_message
+                row.error_code = "SourceCheckFailed"
+                row.coverage_state = "unavailable"
+                session.commit()
+                return
+
+            if result.coverage_state != "source_reported_complete":
+                row.processed_through = next_day
+                row.status = CheckStatus.INCOMPLETE_COVERAGE.value
+                row.finished_at = datetime.now(UTC)
+                row.coverage_state = result.coverage_state
+                if result.coverage_through is not None:
+                    row.coverage_through = result.coverage_through
+                session.commit()
+                return
+
+            row.processed_through = next_day
+            row.coverage_through = result.coverage_through
+            row.coverage_state = result.coverage_state
+            if next_day == row.requested_through:
+                row.status = (
+                    CheckStatus.PUBLICATIONS_FOUND.value
+                    if row.publication_count
+                    else CheckStatus.CHECKED_NO_CHANGES.value
+                )
+                row.finished_at = datetime.now(UTC)
+            session.commit()
+            if row.finished_at is not None:
+                return
+
+
+def running_source_check_ids(engine) -> list[UUID]:
+    with Session(engine) as session:
+        return list(
+            session.scalars(
+                select(SourceCheckRow.id).where(
+                    SourceCheckRow.status == CheckStatus.RUNNING.value
+                )
+            )
+        )
+
+
+@router.get("/current", summary="Получить текущую проверку источника")
+def get_current_source_check(session: SessionDep) -> dict:
+    check = session.scalar(
+        select(SourceCheckRow)
+        .where(SourceCheckRow.status == CheckStatus.RUNNING.value)
+        .order_by(SourceCheckRow.started_at.desc())
+        .limit(1)
+    )
+    if check is None:
+        raise HTTPException(status_code=404, detail="Активной проверки нет")
+    return _serialize_check(check)
+
+
+@router.post(
+    "",
+    status_code=202,
+    summary="Запустить фоновую проверку официального источника",
+)
 def create_source_check(
     payload: SourceCheckRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     session: SessionDep,
     artifact_store: ArtifactStoreDep,
 ) -> dict:
     source = PravoPublicationSource()
-    repository = SqlRegulationsRepository(session)
-
-    def prepare_linked_documents(publication_id: UUID) -> None:
-        publication = session.get(PublicationRow, publication_id)
-        if publication is not None:
-            prepare_proposals_after_source_analysis(session, publication, artifact_store)
-
-    with source_check_connection(request.app.state.engine, source.name):
-        result = check_source(
-            repository,
-            source,
-            artifact_store,
-            from_date=payload.from_date,
-            through_date=payload.through_date,
-            candidate_processor=process_candidate_document,
-            publication_handler=prepare_linked_documents,
-        )
+    start, through = _resolve_range(session, source, payload)
+    try:
+        with source_check_connection(request.app.state.engine, source.name):
+            pass
+    except SourceCheckAlreadyRunning as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Проверка источника уже выполняется. Дождитесь её завершения.",
+        ) from exc
+    check = SourceCheckRow(
+        id=uuid4(),
+        source_name=source.name,
+        status=CheckStatus.RUNNING.value,
+        started_at=datetime.now(UTC),
+        finished_at=None,
+        publication_count=0,
+        coverage_start=start,
+        coverage_through=None,
+        coverage_state="running",
+        coverage_message="Проверка поставлена в очередь; обработка идёт по дням.",
+        requested_from=start,
+        requested_through=through,
+        processed_through=None,
+    )
+    session.add(check)
+    try:
         session.commit()
-    return result.model_dump(mode="json")
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Проверка этого источника уже выполняется. Дождитесь её завершения.",
+        ) from exc
+
+    background_tasks.add_task(
+        run_source_check_job,
+        request.app.state.engine,
+        artifact_store,
+        check.id,
+    )
+    return _serialize_check(check)
+
+
+@router.get("/{check_id}", summary="Получить состояние фоновой проверки")
+def get_source_check(check_id: UUID, session: SessionDep) -> dict:
+    check = session.get(SourceCheckRow, check_id)
+    if check is None:
+        raise HTTPException(status_code=404, detail="Проверка не найдена")
+    return _serialize_check(check)

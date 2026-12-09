@@ -134,6 +134,28 @@ class SqlRegulationsRepository:
                 coverage_through=check.coverage_through,
                 coverage_state=check.coverage_state,
                 coverage_message=check.coverage_message,
+                requested_from=check.requested_from,
+                requested_through=check.requested_through,
+                processed_through=check.processed_through,
             )
         )
+        self.session.flush()
+
+    def update_check(self, check: SourceCheck) -> None:
+        row = self.session.get(SourceCheckRow, check.id)
+        if row is None:
+            raise LookupError(f"Source check {check.id} does not exist")
+        row.status = check.status.value
+        row.started_at = check.started_at
+        row.finished_at = check.finished_at
+        row.publication_count = check.publication_count
+        row.error_code = check.error_code
+        row.error_message = check.error_message
+        row.coverage_start = check.coverage_start
+        row.coverage_through = check.coverage_through
+        row.coverage_state = check.coverage_state
+        row.coverage_message = check.coverage_message
+        row.requested_from = check.requested_from
+        row.requested_through = check.requested_through
+        row.processed_through = check.processed_through
         self.session.flush()

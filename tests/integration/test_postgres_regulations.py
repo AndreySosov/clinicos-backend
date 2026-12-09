@@ -12,7 +12,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from regulations.infrastructure.models import PublicationRow
+from regulations.infrastructure.models import PublicationRow, SourceCheckRow
 from regulations.infrastructure.repositories import (
     SourceCheckAlreadyRunning,
     source_check_connection,
@@ -49,6 +49,18 @@ def test_postgresql_migration_constraints_and_concurrent_check_lock():
         }
         assert "uq_publication_source_dedup" in names
         assert "uq_publication_source_external_id" in names
+        indexes = {
+            item["name"] for item in inspect(engine).get_indexes("regulation_source_checks")
+        }
+        assert "uq_regulation_source_checks_one_running" in indexes
+
+        with Session(engine) as session:
+            session.add(_running_check())
+            session.commit()
+            session.add(_running_check())
+            with pytest.raises(IntegrityError):
+                session.flush()
+            session.rollback()
 
         source_name = "postgres_lock_test"
         with source_check_connection(engine, source_name):
@@ -85,4 +97,18 @@ def _publication(external_id: str, *, dedup_key: str | None = None) -> Publicati
         detected_at=datetime.now(UTC),
         processing_state="needs_review",
         source_metadata={},
+    )
+
+
+def _running_check() -> SourceCheckRow:
+    return SourceCheckRow(
+        id=uuid4(),
+        source_name="pravo_rss",
+        status="running",
+        started_at=datetime.now(UTC),
+        publication_count=0,
+        coverage_state="running",
+        requested_from=None,
+        requested_through=None,
+        processed_through=None,
     )
