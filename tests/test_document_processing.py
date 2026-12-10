@@ -338,7 +338,7 @@ def test_openai_compatible_result_uses_llm_config_and_stays_for_review(monkeypat
     monkeypatch.delenv("LLM_MODEL", raising=False)
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     monkeypatch.setenv("LLM_API_KEY", "test-api-key")
-    monkeypatch.setenv("LLM_MODEL", "test-model")
+    monkeypatch.setenv("LLM_MODEL", "gpt-6.1-sol")
     monkeypatch.setenv("LLM_BASE_URL", "https://api.openai.com/v1/")
     quote = "от 11 мая 2023 г. № 736 признать пункт утратившим силу"
     model_content = {
@@ -386,6 +386,9 @@ def test_openai_compatible_result_uses_llm_config_and_stays_for_review(monkeypat
     assert len(requests) == 1
     assert requests[0][0].full_url == "https://api.openai.com/v1/chat/completions"
     assert requests[0][0].get_header("Authorization") == "Bearer test-api-key"
+    request_body = json.loads(requests[0][0].data)
+    assert request_body["model"] == "gpt-6.1-sol"
+    assert "temperature" not in request_body
     assert result["affected_act_url"].endswith("0001202305120025")
     assert result["publication_url"].endswith("0001202606010083")
     assert result["status"] == "needs_review"

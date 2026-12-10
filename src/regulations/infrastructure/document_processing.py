@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from config import get_settings
 from regulations.domain import LegalAct
@@ -288,19 +289,21 @@ def openai_compatible_json(system_prompt: str, user_payload: dict[str, Any]) -> 
         raise RuntimeError("Set LLM_API_KEY in .env")
     if not model:
         raise RuntimeError("Set LLM_MODEL in .env")
-    request_body = json.dumps(
-        {
-            "model": model,
-            "stream": False,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
-            "temperature": 0,
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
+    payload = {
+        "model": model,
+        "stream": False,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ],
+    }
+    # OpenAI reasoning models default to a non-none reasoning effort and reject
+    # temperature controls in that mode. Keep deterministic temperature for
+    # ordinary OpenAI-compatible chat models.
+    if not _is_openai_reasoning_model(base_url, model):
+        payload["temperature"] = 0
+    request_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         f"{base_url}/chat/completions",
         data=request_body,
@@ -326,6 +329,12 @@ def openai_compatible_json(system_prompt: str, user_payload: dict[str, Any]) -> 
     if not isinstance(parsed, dict):
         raise RuntimeError("LLM provider must return a JSON object")
     return parsed
+
+
+def _is_openai_reasoning_model(base_url: str, model: str) -> bool:
+    if urlsplit(base_url).hostname != "api.openai.com":
+        return False
+    return bool(re.match(r"^(?:gpt-[56][.-]|o[134](?:[.-]|$))", model, re.IGNORECASE))
 
 
 def process_candidate_document(
