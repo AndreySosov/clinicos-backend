@@ -105,7 +105,9 @@ def publication_json(
         ],
         "text_extraction_status": extraction.get("status"),
         "analysis_error_code": analysis_error.get("code"),
+        "analysis_error_message": analysis_error.get("message"),
         "proposal_error_code": (metadata.get("document_proposal_error") or {}).get("code"),
+        "proposal_error_message": (metadata.get("document_proposal_error") or {}).get("message"),
     }
 
 

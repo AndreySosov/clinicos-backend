@@ -284,11 +284,53 @@ def test_candidate_processing_preserves_ocr_and_llm_failures(tmp_path):
     )
     assert llm_state == "analysis_failed"
     assert llm_metadata["analysis_status"] == "failed"
-    assert llm_metadata["analysis_error"]["message"] == "model offline"
+    assert llm_metadata["analysis_error"] == {
+        "code": "RuntimeError",
+        "message": "Обработка не завершилась. Подробности доступны в журнале backend.",
+    }
 
 
 def _raise_model_error():
     raise RuntimeError("model offline")
+
+
+def test_failed_retry_does_not_leave_previous_analysis_visible(tmp_path):
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-test")
+    metadata = {
+        "candidate_act_external_ids": ["act-1"],
+        "official_title": "Изменения",
+        "extracted_text": "Текст публикации",
+        "text_extraction": {"status": "text_layer", "method": "pdftotext"},
+        "change_analysis": {"status": "needs_review", "summary": "Старый анализ"},
+        "document_impacts": [{"document_external_key": "old-document"}],
+        "document_proposal_error": {"code": "RuntimeError"},
+    }
+
+    def provider_payment_error(**kwargs):
+        raise RuntimeError("LLM request failed with HTTP 402")
+
+    failed_metadata, state = processing.process_candidate_document(
+        path=pdf,
+        source_metadata=metadata,
+        watched_acts=[LegalAct(external_id="act-1", title="Постановление № 736")],
+        publication_id="publication-1",
+        publication_url="https://example.test/publication",
+        change_analyzer=provider_payment_error,
+    )
+
+    assert state == "analysis_failed"
+    assert failed_metadata["analysis_status"] == "failed"
+    assert "change_analysis" not in failed_metadata
+    assert "document_impacts" not in failed_metadata
+    assert "document_proposal_error" not in failed_metadata
+    assert failed_metadata["analysis_error"] == {
+        "code": "LLM_HTTP_402",
+        "message": (
+            "LLM-провайдер отклонил запрос (HTTP 402). Проверьте оплату, лимит "
+            "и доступ API-ключа."
+        ),
+    }
 
 
 def test_openai_compatible_result_uses_llm_config_and_stays_for_review(monkeypatch):
@@ -297,7 +339,7 @@ def test_openai_compatible_result_uses_llm_config_and_stays_for_review(monkeypat
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     monkeypatch.setenv("LLM_API_KEY", "test-api-key")
     monkeypatch.setenv("LLM_MODEL", "test-model")
-    monkeypatch.setenv("LLM_BASE_URL", "https://routerai.ru/api/v1/")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.openai.com/v1/")
     quote = "от 11 мая 2023 г. № 736 признать пункт утратившим силу"
     model_content = {
         "affected_act_external_id": "0001202305120025",
@@ -342,7 +384,7 @@ def test_openai_compatible_result_uses_llm_config_and_stays_for_review(monkeypat
     )
 
     assert len(requests) == 1
-    assert requests[0][0].full_url == "https://routerai.ru/api/v1/chat/completions"
+    assert requests[0][0].full_url == "https://api.openai.com/v1/chat/completions"
     assert requests[0][0].get_header("Authorization") == "Bearer test-api-key"
     assert result["affected_act_url"].endswith("0001202305120025")
     assert result["publication_url"].endswith("0001202606010083")

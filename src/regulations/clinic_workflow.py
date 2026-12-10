@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from regulations.infrastructure.document_processing import (
     find_act_mentions,
     openai_compatible_json,
+    safe_processing_error,
 )
 from regulations.infrastructure.docx_files import (
     DocxError,
@@ -483,7 +484,7 @@ def prepare_proposals_after_source_analysis(
                 organization_id=organization_id,
             )
     except Exception as exc:
-        metadata["document_proposal_error"] = {"code": type(exc).__name__}
+        metadata["document_proposal_error"] = safe_processing_error(exc)
         publication.source_metadata = metadata
         return []
 

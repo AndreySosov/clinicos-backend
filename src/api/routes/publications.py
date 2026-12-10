@@ -13,7 +13,10 @@ from api.errors import ProposalPreparationError
 from api.presenters import proposal_json, publication_json
 from regulations.clinic_workflow import prepare_proposals_after_source_analysis
 from regulations.domain import LegalAct
-from regulations.infrastructure.document_processing import process_candidate_document
+from regulations.infrastructure.document_processing import (
+    process_candidate_document,
+    safe_processing_error,
+)
 from regulations.infrastructure.models import (
     ClinicDocumentRow,
     DocumentChangeProposalRow,
@@ -105,7 +108,7 @@ def prepare_proposals(
         publication = session.get(PublicationRow, publication_id)
         if publication is not None:
             metadata = dict(publication.source_metadata)
-            metadata["document_proposal_error"] = {"code": type(exc).__name__}
+            metadata["document_proposal_error"] = safe_processing_error(exc)
             publication.source_metadata = metadata
             session.commit()
         raise ProposalPreparationError from exc

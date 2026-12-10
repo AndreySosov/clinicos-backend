@@ -402,7 +402,7 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
             _get(f"{base_url}/api/publications/{source_publication_id}")
         )
         assert publication_response["analysis_status"] == "failed"
-        assert publication_response["analysis_error_code"] == "RuntimeError"
+        assert publication_response["analysis_error_code"] == "LLM_API_KEY_MISSING"
 
         upload_bytes = build_demo_docx(
             "Загруженный синтетический документ",

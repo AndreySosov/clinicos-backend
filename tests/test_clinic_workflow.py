@@ -218,6 +218,33 @@ def test_model_can_report_no_applicable_change_without_creating_proposal(runtime
     assert publication.source_metadata["document_impacts"][0]["needs_review"] is True
 
 
+def test_proposal_failure_saves_safe_provider_diagnostic(runtime, monkeypatch):
+    session, _, artifact_store = runtime
+    seed_demo_data(session, artifact_store)
+    publication = _publication(session)
+    publication.source_metadata = {
+        **publication.source_metadata,
+        "analysis_status": "completed",
+    }
+
+    def payment_error(system, payload):
+        raise RuntimeError("LLM request failed with HTTP 402")
+
+    monkeypatch.setattr(clinic_workflow, "openai_compatible_json", payment_error)
+    proposals = clinic_workflow.prepare_proposals_after_source_analysis(
+        session, publication, artifact_store
+    )
+
+    assert proposals == []
+    assert publication.source_metadata["document_proposal_error"] == {
+        "code": "LLM_HTTP_402",
+        "message": (
+            "LLM-провайдер отклонил запрос (HTTP 402). Проверьте оплату, лимит "
+            "и доступ API-ключа."
+        ),
+    }
+
+
 def test_saved_routerai_general_rules_reference_is_only_potentially_affected(
     runtime, monkeypatch
 ):

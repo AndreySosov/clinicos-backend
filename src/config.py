@@ -33,7 +33,7 @@ class Settings:
             fixture_file=Path(env.get("CLINICOS_FIXTURE_FILE", "data/fixtures/publications.json")),
             llm_api_key=_optional_value(env, "LLM_API_KEY") or "",
             llm_base_url=(
-                _optional_value(env, "LLM_BASE_URL") or "https://routerai.ru/api/v1"
+                _optional_value(env, "LLM_BASE_URL") or "https://api.openai.com/v1"
             ).rstrip("/"),
             llm_model=_optional_value(env, "LLM_MODEL") or "",
             pdftotext=_optional_value(env, "CLINICOS_PDFTOTEXT"),

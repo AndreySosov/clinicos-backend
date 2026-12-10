@@ -26,9 +26,9 @@ def test_settings_uses_provider_neutral_values_and_reads_application_paths():
     assert "generic-model" not in repr(settings)
 
 
-def test_settings_defaults_to_routerai_openai_compatible_endpoint():
+def test_settings_defaults_to_openai_endpoint():
     settings = Settings.from_environment({})
 
     assert settings.llm_api_key == ""
-    assert settings.llm_base_url == "https://routerai.ru/api/v1"
+    assert settings.llm_base_url == "https://api.openai.com/v1"
     assert settings.llm_model == ""
