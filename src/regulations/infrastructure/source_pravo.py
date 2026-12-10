@@ -67,6 +67,9 @@ _STOP_WORDS = {
     "номер",
 }
 _EXPLICIT_NUMBER = re.compile(r"(?:№|\bN)\s*(\d{1,5})(?:-[А-ЯЁA-Z0-9]+)?", re.IGNORECASE)
+_REGISTRATION_NOTICE = re.compile(
+    r"\bзарегистрирован(?:а|о|ы)?\b", re.IGNORECASE
+)
 _AUTHORITY_WORDS = {
     "правительств",
     "министерств",
@@ -443,16 +446,13 @@ def _publication_id(page_url: str) -> str:
 
 
 def _candidate_acts(title: str, watchlist: Sequence[LegalAct]) -> list[LegalAct]:
-    title_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(title)}
-    title_words = _words(title)
+    # Portal titles can append a registration number that is unrelated to the
+    # publication's own act number. A bare number is also not a legal relation:
+    # numbers such as 736 repeat across authorities and subjects.
+    title_scope = _candidate_title_scope(title)
+    title_words = _words(title_scope)
     candidates = []
     for act in watchlist:
-        act_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(act.title)}
-        if act.external_id.isdigit() and len(act.external_id) <= 5:
-            act_numbers.add(act.external_id)
-        if act_numbers & title_numbers:
-            candidates.append(act)
-            continue
         act_words = _words(act.title)
         overlap_denominator = min(len(act_words), len(title_words))
         shared = act_words & title_words
@@ -467,9 +467,10 @@ def _candidate_acts(title: str, watchlist: Sequence[LegalAct]) -> list[LegalAct]
 
 
 def _candidate_reasons(title: str, acts: Sequence[LegalAct]) -> dict[str, list[str]]:
-    title_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(title)}
-    title_words = _words(title)
-    title_authority = _authority_tokens(title)
+    title_scope = _candidate_title_scope(title)
+    title_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(title_scope)}
+    title_words = _words(title_scope)
+    title_authority = _authority_tokens(title_scope)
     reasons: dict[str, list[str]] = {}
     for act in acts:
         act_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(act.title)}
@@ -485,6 +486,11 @@ def _candidate_reasons(title: str, acts: Sequence[LegalAct]) -> dict[str, list[s
             matches.append("shared_topic_terms:" + ",".join(sorted(shared_topics)))
         reasons[act.external_id] = matches
     return reasons
+
+
+def _candidate_title_scope(title: str) -> str:
+    """Exclude portal registration metadata from title matching and diagnostics."""
+    return _REGISTRATION_NOTICE.split(title, maxsplit=1)[0]
 
 
 def _authority_tokens(text: str) -> set[str]:

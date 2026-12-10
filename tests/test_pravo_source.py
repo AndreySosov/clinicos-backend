@@ -393,3 +393,24 @@ def test_title_candidate_uses_the_old_act_reference_text():
     assert [act.external_id for act in _candidate_acts(candidate.title, [_act_736()])] == [
         CASE_736_ID
     ]
+
+
+def test_registration_number_does_not_make_unrelated_publication_a_candidate():
+    title = (
+        'Приказ Департамента имущественных и земельных отношений Костромской области '
+        'от 04.12.2026 № 205-од "Об установлении охранных зон газопроводов '
+        'газораспределительных сетей" (Зарегистрирован 07.12.2026 № 736)'
+    )
+
+    assert _candidate_acts(title, [_act_736()]) == []
+
+
+def test_repeated_number_in_unrelated_regional_amendment_is_not_a_candidate():
+    title = (
+        'Постановление Правительства Ленинградской области от 30.11.2026 № 912 '
+        '"О внесении изменения в постановление Правительства Ленинградской области '
+        'от 23 ноября 2021 года № 736 "Об утверждении перечня главных '
+        'администраторов доходов областного бюджета Ленинградской области"'
+    )
+
+    assert _candidate_acts(title, [_act_736()]) == []
