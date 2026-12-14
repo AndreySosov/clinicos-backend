@@ -12,10 +12,11 @@ from sqlalchemy import select
 from regulations import clinic_workflow
 from regulations.clinic_workflow import (
     DEMO_ACT_ID,
+    DEMO_DOCUMENT_KEY,
     DEMO_DOCUMENT_TEXT,
     ProposalConflictError,
-    create_document_proposals,
     decide_document_proposal,
+    prepare_proposals_after_source_analysis,
     seed_demo_data,
 )
 from regulations.infrastructure import document_processing
@@ -52,6 +53,7 @@ def _publication(session):
         processing_state="needs_review",
         source_metadata={
             "official_title": "Постановление Правительства РФ № 659",
+            "analysis_status": "completed",
             "change_analysis": {
                 "affected_act_external_id": DEMO_ACT_ID,
                 "affected_act_title": "Постановление Правительства РФ № 736",
@@ -83,6 +85,36 @@ def _publication(session):
     session.add(row)
     session.flush()
     return row
+
+
+def _impact_result(session, publication, status="affected", document_excerpt=""):
+    document = session.scalar(
+        select(ClinicDocumentRow).where(ClinicDocumentRow.external_key == DEMO_DOCUMENT_KEY)
+    )
+    assert document is not None
+    version = session.scalar(
+        select(ClinicDocumentVersionRow).where(ClinicDocumentVersionRow.document_id == document.id)
+    )
+    assert version is not None
+    fact = publication.source_metadata["change_analysis"]["source_facts"][0]
+    return {
+        "impact_status": status,
+        "affected_act_external_id": DEMO_ACT_ID,
+        "publication_external_id": publication.external_id,
+        "document_version_id": str(version.id),
+        "change_basis_type": "confirmed_contradiction" if status == "affected" else "none",
+        "changed_provision": fact["quote"] if status == "affected" else "",
+        "source_fact_indexes": [0] if status == "affected" else [],
+        "document_excerpt": document_excerpt or DEMO_DOCUMENT_TEXT[:120]
+        if status == "affected"
+        else "",
+        "explanation": (
+            "Общая формулировка не доказывает, что изменение затрагивает этот документ."
+            if status == "needs_review"
+            else "Synthetic impact evidence in test."
+        ),
+        "uncertainty_reason": "Needs human review" if status == "needs_review" else "",
+    }
 
 
 def _proposal_result():
@@ -120,7 +152,12 @@ def test_seeded_document_proposal_accepts_into_new_immutable_version(runtime, mo
         return _proposal_result()
 
     monkeypatch.setattr(clinic_workflow, "openai_compatible_json", fake_openrouter)
-    proposals = create_document_proposals(session, publication, artifact_store)
+    proposals = prepare_proposals_after_source_analysis(
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=lambda _system, _payload: _impact_result(session, publication),
+    )
     session.commit()
 
     assert len(proposals) == 1
@@ -135,7 +172,17 @@ def test_seeded_document_proposal_accepts_into_new_immutable_version(runtime, mo
     impact = publication.source_metadata["document_impacts"][0]
     assert impact["impact_status"] == "affected"
     assert impact["change_status"] == "requires_change"
-    assert create_document_proposals(session, publication, artifact_store)[0].id == proposal.id
+    assert (
+        prepare_proposals_after_source_analysis(
+            session,
+            publication,
+            artifact_store,
+            impact_analyzer=lambda *_: (_ for _ in ()).throw(
+                AssertionError("cached impact should not be re-evaluated")
+            ),
+        )[0].id
+        == proposal.id
+    )
     assert len(calls) == 1
 
     version = decide_document_proposal(session, proposal.id, accept=True, decision_note="Проверено")
@@ -171,7 +218,12 @@ def test_rejection_keeps_document_version_unchanged(runtime, monkeypatch):
         "openai_compatible_json",
         lambda system, payload: _proposal_result(),
     )
-    proposal = create_document_proposals(session, publication, artifact_store)[0]
+    proposal = prepare_proposals_after_source_analysis(
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=lambda _system, _payload: _impact_result(session, publication),
+    )[0]
 
     assert (
         decide_document_proposal(
@@ -213,9 +265,19 @@ def test_model_can_report_no_applicable_change_without_creating_proposal(runtime
         },
     )
 
-    assert create_document_proposals(session, publication, artifact_store) == []
+    assert (
+        prepare_proposals_after_source_analysis(
+            session,
+            publication,
+            artifact_store,
+            impact_analyzer=lambda _system, _payload: _impact_result(
+                session, publication, status="not_affected"
+            ),
+        )
+        == []
+    )
     assert publication.source_metadata["document_impacts"][0]["impact_status"] == "not_affected"
-    assert publication.source_metadata["document_impacts"][0]["needs_review"] is True
+    assert publication.source_metadata["document_impacts"][0]["needs_review"] is False
 
 
 def test_proposal_failure_saves_safe_provider_diagnostic(runtime, monkeypatch):
@@ -232,30 +294,44 @@ def test_proposal_failure_saves_safe_provider_diagnostic(runtime, monkeypatch):
 
     monkeypatch.setattr(clinic_workflow, "openai_compatible_json", payment_error)
     proposals = clinic_workflow.prepare_proposals_after_source_analysis(
-        session, publication, artifact_store
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=lambda *_: (_ for _ in ()).throw(
+            RuntimeError("LLM request failed with HTTP 402")
+        ),
     )
 
     assert proposals == []
     assert publication.source_metadata["document_proposal_error"] == {
         "code": "LLM_HTTP_402",
         "message": (
-            "LLM-провайдер отклонил запрос (HTTP 402). Проверьте оплату, лимит "
-            "и доступ API-ключа."
+            "LLM-провайдер отклонил запрос (HTTP 402). Проверьте оплату, лимит и доступ API-ключа."
         ),
     }
 
 
-def test_saved_routerai_general_rules_reference_is_only_potentially_affected(
-    runtime, monkeypatch
-):
+def test_saved_routerai_general_rules_reference_is_only_potentially_affected(runtime, monkeypatch):
     fixture = json.loads(LIVE_659_FIXTURE.read_text(encoding="utf-8"))
     session, _, artifact_store = runtime
     _, document = seed_demo_data(session, artifact_store)
     publication = _publication(session)
+    analysis_response = {
+        **fixture["analysis_response"],
+        "classification": "change_detected",
+        "source_facts": [
+            {
+                "kind": "repealed_provision",
+                "fact": "The published act expressly repeals the listed paid-services rules.",
+                "quote": fixture["analysis_response"]["source_quotes"][1]["quote"],
+                "page": 18,
+            }
+        ],
+    }
     monkeypatch.setattr(
         document_processing,
         "openai_compatible_json",
-        lambda system, payload: fixture["analysis_response"],
+        lambda system, payload, **_kwargs: analysis_response,
     )
     analysis = document_processing.analyze_with_llm(
         publication_title=fixture["publication"]["title"],
@@ -278,25 +354,43 @@ def test_saved_routerai_general_rules_reference_is_only_potentially_affected(
 
     monkeypatch.setattr(clinic_workflow, "openai_compatible_json", replay_saved_proposal)
     base_version = session.scalar(
-        select(ClinicDocumentVersionRow).where(
-            ClinicDocumentVersionRow.document_id == document.id
-        )
+        select(ClinicDocumentVersionRow).where(ClinicDocumentVersionRow.document_id == document.id)
     )
     original_docx = Path(base_version.docx_path).read_bytes()
     original_digest = hashlib.sha256(original_docx).hexdigest()
 
     assert "№ 736" not in base_version.content
-    assert create_document_proposals(session, publication, artifact_store) == []
+    impacts = clinic_workflow.prepare_proposals_after_source_analysis(
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=lambda _system, payload: (
+            second_stage_payloads.append(payload)
+            or {
+                **_impact_result(session, publication, status="needs_review"),
+            }
+        ),
+    )
+    assert impacts == []
 
     impact = publication.source_metadata["document_impacts"][0]
-    assert impact["impact_status"] == "affected"
+    assert impact["impact_status"] == "needs_review"
     assert impact["change_status"] == "potentially_affected"
     assert impact["needs_review"] is True
-    assert "не доказывает, что эта общая формулировка устарела" in impact["impact_summary"]
-    forwarded_facts = second_stage_payloads[0]["source_facts"]
-    assert forwarded_facts == analysis["source_facts"]
-    assert {fact.get("date") for fact in forwarded_facts} >= {"2026-09-01", "2031-09-01"}
-    assert second_stage_payloads[0]["historical_comparison"]["complete"] is False
+    assert impact["change_status"] == "potentially_affected"
+    assert impact["needs_review"] is True
+    forwarded_facts = second_stage_payloads[0]["verified_source_facts"]
+    expected_verified_facts = [
+        fact
+        for fact in analysis["source_facts"]
+        if any(fact["quote"] in source_quote["quote"] for source_quote in analysis["source_quotes"])
+    ]
+    assert [fact["quote"] for fact in forwarded_facts] == [
+        fact["quote"] for fact in expected_verified_facts
+    ]
+    assert forwarded_facts
+    assert second_stage_payloads[0]["changed_act_external_id"] == DEMO_ACT_ID
+    assert second_stage_payloads[0]["document"]["version_id"] == str(base_version.id)
     assert Path(base_version.docx_path).read_bytes() == original_docx
     assert hashlib.sha256(Path(base_version.docx_path).read_bytes()).hexdigest() == original_digest
     assert (
@@ -309,6 +403,93 @@ def test_saved_routerai_general_rules_reference_is_only_potentially_affected(
     )
 
 
+def test_synthetic_facts_and_verified_requirement_are_context_only(runtime):
+    session, _, artifact_store = runtime
+    _, document = seed_demo_data(session, artifact_store)
+    publication = _publication(session)
+    synthetic_facts = [
+        "Тестовый документ используется по состоянию на 11.12.2026.",
+        "Пациент подписывает единый документ с условиями услуг и согласием одной подписью.",
+        "Отдельное согласие и отдельное подтверждение не оформляются.",
+        "Для рассматриваемой обработки клиника использует согласие как правовое основание.",
+    ]
+    legal_context = {
+        "provision": "152-ФЗ, часть 1 статьи 9",
+        "added_sentence": "Согласие должно быть оформлено отдельно.",
+        "effective_on": "2025-09-01",
+        "scope": "Только изменение части 1 статьи 9.",
+    }
+    captured_payloads = []
+
+    proposals = prepare_proposals_after_source_analysis(
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=lambda _system, payload: (
+            captured_payloads.append(payload)
+            or _impact_result(session, publication, status="needs_review")
+        ),
+        synthetic_factual_context=synthetic_facts,
+        verified_requirement_context=legal_context,
+    )
+
+    assert proposals == []
+    assert captured_payloads[0]["synthetic_factual_context"] == synthetic_facts
+    assert captured_payloads[0]["verified_requirement_context"] == legal_context
+    assert DEMO_DOCUMENT_TEXT in captured_payloads[0]["document"]["text"]
+    impact = publication.source_metadata["document_impacts"][0]
+    assert impact["impact_status"] == "needs_review"
+    assert impact["synthetic_factual_context"] == synthetic_facts
+    assert impact["verified_requirement_context"] == legal_context
+    assert (
+        session.scalar(
+            select(DocumentChangeProposalRow).where(
+                DocumentChangeProposalRow.publication_id == publication.id
+            )
+        )
+        is None
+    )
+
+
+def test_synthetic_context_reaches_two_stage_proposal_without_publication_reanalysis(
+    runtime, monkeypatch
+):
+    session, _, artifact_store = runtime
+    _, document = seed_demo_data(session, artifact_store)
+    publication = _publication(session)
+    synthetic_facts = ["Synthetic signed once; no separate consent action is performed."]
+    legal_context = {"provision": "152-ФЗ, часть 1 статьи 9", "effective_on": "2025-09-01"}
+    impact_payloads = []
+    impact_system_prompts = []
+    proposal_payloads = []
+
+    monkeypatch.setattr(
+        clinic_workflow,
+        "openai_compatible_json",
+        lambda _system, payload: proposal_payloads.append(payload) or _proposal_result(),
+    )
+    proposals = prepare_proposals_after_source_analysis(
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=lambda system, payload: (
+            impact_system_prompts.append(system)
+            or impact_payloads.append(payload)
+            or _impact_result(session, publication, document_excerpt=DEMO_DOCUMENT_TEXT[:120])
+        ),
+        synthetic_factual_context=synthetic_facts,
+        verified_requirement_context=legal_context,
+    )
+
+    assert len(impact_payloads) + len(proposal_payloads) == 2
+    assert "JSON" in impact_system_prompts[0]
+    assert impact_payloads[0]["synthetic_factual_context"] == synthetic_facts
+    assert impact_payloads[0]["verified_requirement_context"] == legal_context
+    assert proposal_payloads[0]["synthetic_factual_context"] == synthetic_facts
+    assert proposal_payloads[0]["verified_requirement_context"] == legal_context
+    assert len(proposals) == 1
+
+
 def test_general_rule_reference_cannot_qualify_as_explicit_obsolete_citation(runtime, monkeypatch):
     session, _, artifact_store = runtime
     seed_demo_data(session, artifact_store)
@@ -317,11 +498,20 @@ def test_general_rule_reference_cannot_qualify_as_explicit_obsolete_citation(run
     result["change_basis_type"] = "explicit_repealed_reference"
     monkeypatch.setattr(clinic_workflow, "openai_compatible_json", lambda system, payload: result)
 
-    assert create_document_proposals(session, publication, artifact_store) == []
+    assert (
+        clinic_workflow.prepare_proposals_after_source_analysis(
+            session,
+            publication,
+            artifact_store,
+            impact_analyzer=lambda *_: _impact_result(session, publication, status="needs_review"),
+        )
+        == []
+    )
     impact = publication.source_metadata["document_impacts"][0]
-    assert impact["impact_status"] == "affected"
+    assert impact["impact_status"] == "needs_review"
     assert impact["change_status"] == "potentially_affected"
-    assert "прямой ссылки" in impact["impact_summary"]
+    assert impact["change_status"] == "potentially_affected"
+    assert impact["needs_review"] is True
 
 
 def test_missing_prepared_file_does_not_create_approved_version(runtime, monkeypatch):
@@ -333,7 +523,12 @@ def test_missing_prepared_file_does_not_create_approved_version(runtime, monkeyp
         "openai_compatible_json",
         lambda system, payload: _proposal_result(),
     )
-    proposal = create_document_proposals(session, publication, artifact_store)[0]
+    proposal = prepare_proposals_after_source_analysis(
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=lambda _system, _payload: _impact_result(session, publication),
+    )[0]
     Path(proposal.prepared_docx_path).unlink()
 
     with pytest.raises(ValueError, match="не утверждена"):

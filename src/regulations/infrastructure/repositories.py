@@ -52,20 +52,69 @@ class SqlRegulationsRepository:
     def __init__(self, session: Session):
         self.session = session
 
-    def add_act(self, external_id: str, title: str) -> LegalAct:
-        row = LegalActRow(id=uuid4(), external_id=external_id, title=title)
+    def add_act(self, external_id: str, title: str, *, number: str | None = None) -> LegalAct:
+        row = LegalActRow(id=uuid4(), external_id=external_id, title=title, number=number)
         self.session.add(row)
         self.session.flush()
-        return LegalAct(id=row.id, external_id=row.external_id, title=row.title)
+        return LegalAct(
+            id=row.id,
+            external_id=row.external_id,
+            title=row.title,
+            number=row.number,
+            act_type=row.act_type,
+            adopted_on=row.adopted_on,
+            issuing_authority=row.issuing_authority,
+        )
 
     def find_act_by_external_id(self, external_id: str) -> LegalAct | None:
         row = self.session.scalar(select(LegalActRow).where(LegalActRow.external_id == external_id))
-        return LegalAct(id=row.id, external_id=row.external_id, title=row.title) if row else None
+        return (
+            LegalAct(
+                id=row.id,
+                external_id=row.external_id,
+                title=row.title,
+                number=row.number,
+                act_type=row.act_type,
+                adopted_on=row.adopted_on,
+                issuing_authority=row.issuing_authority,
+                categories=tuple(row.categories or ()),
+                legal_status=row.legal_status,
+            )
+            if row
+            else None
+        )
+
+    def list_catalog_acts(self) -> list[LegalAct]:
+        rows = self.session.scalars(select(LegalActRow).order_by(LegalActRow.external_id))
+        return [
+            LegalAct(
+                id=row.id,
+                external_id=row.external_id,
+                title=row.title,
+                number=row.number,
+                act_type=row.act_type,
+                adopted_on=row.adopted_on,
+                issuing_authority=row.issuing_authority,
+                categories=tuple(row.categories or ()),
+                legal_status=row.legal_status,
+            )
+            for row in rows
+        ]
 
     def list_watched_acts(self) -> list[LegalAct]:
         query = select(LegalActRow).join(WatchlistRow).where(WatchlistRow.enabled.is_(True))
         return [
-            LegalAct(id=row.id, external_id=row.external_id, title=row.title)
+            LegalAct(
+                id=row.id,
+                external_id=row.external_id,
+                title=row.title,
+                number=row.number,
+                act_type=row.act_type,
+                adopted_on=row.adopted_on,
+                issuing_authority=row.issuing_authority,
+                categories=tuple(row.categories or ()),
+                legal_status=row.legal_status,
+            )
             for row in self.session.scalars(query)
         ]
 

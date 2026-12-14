@@ -10,8 +10,10 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from config import get_settings
 from regulations.domain import LegalAct
@@ -41,6 +43,57 @@ _RUSSIAN_DATE = re.compile(
     r"июля|августа|сентября|октября|ноября|декабря)\s+(?P<year>\d{4})\s*г\.?",
     re.IGNORECASE,
 )
+PUBLICATION_ANALYSIS_PROMPT_VERSION = "publication-analysis-v2"
+PUBLICATION_ANALYSIS_SCHEMA_VERSION = "publication-analysis-v1"
+
+
+class _StrictResponseModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _SourceQuote(_StrictResponseModel):
+    quote: str = Field(min_length=1)
+    page: int = Field(ge=1)
+
+
+class _SourceFact(_StrictResponseModel):
+    kind: Literal["approved_regulation", "effective_date", "repealed_provision", "other"]
+    fact: str = Field(min_length=1)
+    quote: str = Field(min_length=1)
+    page: int = Field(ge=1)
+
+
+class PublicationAnalysisResponse(_StrictResponseModel):
+    classification: Literal[
+        "change_detected", "not_relevant", "insufficient_information"
+    ]
+    affected_act_external_id: str
+    affected_act_title: str
+    change_nature: Literal["amendment", "repeal", "replacement", "other", "unclear"]
+    summary: str = Field(min_length=1)
+    change_basis: str
+    source_quotes: list[_SourceQuote]
+    source_facts: list[_SourceFact]
+    status: Literal["needs_review"]
+
+    @model_validator(mode="after")
+    def validate_classification(self):
+        if self.classification == "change_detected":
+            if not self.affected_act_external_id or self.change_nature == "unclear":
+                raise ValueError("change_detected requires an affected act and change nature")
+            if not self.change_basis.strip() or not self.source_quotes:
+                raise ValueError("change_detected requires basis and source evidence")
+        elif self.classification == "not_relevant":
+            if self.affected_act_external_id or self.change_nature != "unclear":
+                raise ValueError("not_relevant cannot claim an affected act or change nature")
+            if not self.summary.strip():
+                raise ValueError("not_relevant requires an explanation")
+        elif self.change_nature != "unclear":
+            raise ValueError("insufficient_information must keep change_nature unclear")
+        return self
+
+
+PUBLICATION_ANALYSIS_JSON_SCHEMA = PublicationAnalysisResponse.model_json_schema()
 
 
 @dataclass(frozen=True)
@@ -56,10 +109,13 @@ class PdfText:
 
 
 def extract_pdf_text(path: Path) -> PdfText:
-    """Use Poppler's text layer first, then the installed Tesseract OCR engine."""
+    """Read a PDF text layer before using Tesseract OCR."""
     settings = get_settings()
     pdftotext = settings.pdftotext or shutil.which("pdftotext")
     if not pdftotext:
+        text_layer = _extract_pdfium_text(path)
+        if text_layer is not None:
+            return text_layer
         ocr = _ocr_pdf(path)
         if ocr.status == "ocr_unavailable":
             return PdfText(
@@ -92,6 +148,35 @@ def extract_pdf_text(path: Path) -> PdfText:
     return _ocr_pdf(path)
 
 
+def _extract_pdfium_text(path: Path) -> PdfText | None:
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return None
+
+    try:
+        document = pdfium.PdfDocument(str(path))
+        pages: list[str] = []
+        try:
+            for page_index in range(len(document)):
+                page = document[page_index]
+                try:
+                    text_page = page.get_textpage()
+                    try:
+                        pages.append(text_page.get_text_bounded())
+                    finally:
+                        text_page.close()
+                finally:
+                    page.close()
+        finally:
+            document.close()
+    except Exception:
+        return None
+    if any(_has_readable_text(page) for page in pages):
+        return PdfText("text_layer", "pdfium", tuple(pages))
+    return None
+
+
 def _ocr_pdf(path: Path) -> PdfText:
     settings = get_settings()
     pdftoppm = settings.pdftoppm or shutil.which("pdftoppm")
@@ -102,29 +187,49 @@ def _ocr_pdf(path: Path) -> PdfText:
             None,
             error="Scanned PDF has no text layer and Tesseract OCR was not found",
         )
+    pdfium = None
     if not pdftoppm:
-        return PdfText(
-            "ocr_unavailable",
-            None,
-            error="Scanned PDF has no text layer and pdftoppm was not found",
-        )
+        try:
+            import pypdfium2 as pdfium
+        except ImportError:
+            return PdfText(
+                "ocr_unavailable",
+                None,
+                error="Scanned PDF has no text layer; neither pdftoppm nor PDFium is available",
+            )
 
     try:
         with tempfile.TemporaryDirectory(prefix="clinicos-ocr-") as temporary:
             prefix = Path(temporary) / "page"
-            render = subprocess.run(
-                [pdftoppm, "-r", "300", "-png", "-gray", str(path), str(prefix)],
-                capture_output=True,
-                check=False,
-                timeout=180,
-            )
-            if render.returncode:
-                return PdfText(
-                    "ocr_failed",
-                    "tesseract",
-                    error=render.stderr.decode("utf-8", errors="replace")[:1500]
-                    or f"pdftoppm exited with code {render.returncode}",
+            if pdftoppm:
+                render = subprocess.run(
+                    [pdftoppm, "-r", "300", "-png", "-gray", str(path), str(prefix)],
+                    capture_output=True,
+                    check=False,
+                    timeout=180,
                 )
+                if render.returncode:
+                    return PdfText(
+                        "ocr_failed",
+                        "tesseract",
+                        error=render.stderr.decode("utf-8", errors="replace")[:1500]
+                        or f"pdftoppm exited with code {render.returncode}",
+                    )
+            else:
+                document = pdfium.PdfDocument(str(path))
+                try:
+                    for page_index in range(len(document)):
+                        page = document[page_index]
+                        try:
+                            bitmap = page.render(scale=300 / 72, grayscale=True)
+                            try:
+                                bitmap.to_pil().save(f"{prefix}-{page_index + 1}.png")
+                            finally:
+                                bitmap.close()
+                        finally:
+                            page.close()
+                finally:
+                    document.close()
 
             images = sorted(Path(temporary).glob("page-*.png"), key=_page_number)
             if not images:
@@ -164,17 +269,26 @@ def _ocr_pdf(path: Path) -> PdfText:
                     "ocr_failed", "tesseract", tuple(pages), "OCR produced no readable text"
                 )
             return PdfText("ocr_completed", "tesseract", tuple(pages))
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except Exception as exc:
         return PdfText("ocr_failed", "tesseract", error=_error_text(exc))
 
 
-def find_act_mentions(text: str, acts: list[dict[str, str]]) -> list[dict[str, Any]]:
-    """Find number citations as candidates; this never confirms a legal relation."""
+def find_act_mentions(
+    text: str,
+    acts: list[dict[str, Any]],
+    *,
+    publication_id: str | None = None,
+    publication_title: str | None = None,
+) -> list[dict[str, Any]]:
+    """Classify formal citations using citation role and available act metadata."""
     pages = _split_pages(text)
     mentions: list[dict[str, Any]] = []
     for act in acts:
         numbers = {match.group(1) for match in _ACT_NUMBER.finditer(act["title"])}
-        if act["external_id"].isdigit() and len(act["external_id"]) <= 5:
+        explicit_number = act.get("number")
+        if explicit_number and explicit_number.isdigit() and len(explicit_number) <= 5:
+            numbers.add(explicit_number)
+        elif act["external_id"].isdigit() and len(act["external_id"]) <= 5:
             numbers.add(act["external_id"])
         for page_number, page in enumerate(pages, start=1):
             for number in numbers:
@@ -186,6 +300,14 @@ def find_act_mentions(text: str, acts: list[dict[str, str]]) -> list[dict[str, A
                     start = max(0, match.start() - 240)
                     end = min(len(page), match.end() + 240)
                     quote = _WHITESPACE.sub(" ", page[start:end]).strip()
+                    role, reason = _citation_role(
+                        page,
+                        match.start(),
+                        match.end(),
+                        act,
+                        publication_id,
+                        publication_title,
+                    )
                     mentions.append(
                         {
                             "act_external_id": act["external_id"],
@@ -193,11 +315,135 @@ def find_act_mentions(text: str, acts: list[dict[str, str]]) -> list[dict[str, A
                             "number": number,
                             "page": page_number,
                             "quote": quote,
-                            "match_basis": "act_number_only",
+                            "match_basis": "number_with_context",
+                            "relation_role": role,
+                            "relation_reason": reason,
                             "relation_state": "needs_review",
                         }
                     )
     return _unique_mentions(mentions)
+
+
+def _citation_role(
+    page: str,
+    start: int,
+    end: int,
+    act: dict[str, Any],
+    publication_id: str | None,
+    publication_title: str | None,
+) -> tuple[str, str]:
+    """Avoid treating collection numbers and the amending act itself as targets."""
+    context_start = max(0, start - 120)
+    context_end = min(len(page), end + 120)
+    context = _normalize_text(page[context_start:context_end])
+    before = _normalize_text(page[max(0, start - 180):start])
+    preceding_reference = _normalize_text(page[max(0, start - 115):start])
+    following_reference = _normalize_text(page[end:min(len(page), end + 45)])
+    year_issue = re.search(r"\b(?:19|20)\d{2},?\s*$", preceding_reference)
+    if (
+        re.search(r"(?:собрание законодательства|ведомости)[^.;]{0,90}$", preceding_reference)
+        or (
+            year_issue
+            and re.match(r",?\s*(?:ст|сt|cr|ct)\.?\s*\d", following_reference)
+        )
+    ):
+        return "bibliographic_reference", "Номер указан как выпуск официального сборника."
+
+    act_number = str(act.get("number") or "")
+    act_date = act.get("adopted_on")
+    act_date_text = act_date.isoformat() if hasattr(act_date, "isoformat") else str(act_date or "")
+    date_matches = [
+        act_date_text,
+        re.sub(r"^(\d{4})-(\d{2})-(\d{2})$", r"\3.\2.\1", act_date_text),
+    ] if act_date_text else []
+    if act_date_text:
+        try:
+            parsed_date = date.fromisoformat(act_date_text[:10])
+            month_name = next(
+                name for name, month_number in _RUSSIAN_MONTHS.items()
+                if month_number == parsed_date.month
+            )
+            date_matches.append(f"{parsed_date.day} {month_name} {parsed_date.year}")
+        except (ValueError, StopIteration):
+            pass
+    date_match = any(_normalize_text(value) in context for value in date_matches if value)
+    type_text = _normalize_text(str(act.get("act_type") or ""))
+    authority = _normalize_text(str(act.get("issuing_authority") or ""))
+    generic_authority_tokens = {
+        "россия",
+        "российская",
+        "российской",
+        "федерация",
+        "федерации",
+        "рф",
+    }
+    authority_tokens = [
+        token
+        for token in authority.split()
+        if len(token) > 4 and token not in generic_authority_tokens
+    ]
+    type_tokens = [token for token in type_text.split() if len(token) > 3]
+    type_match = bool(
+        type_tokens and all(token in context for token in type_tokens)
+    )
+    authority_match = bool(
+        authority_tokens and any(token in context for token in authority_tokens)
+    )
+    identity_match = date_match or type_match or authority_match
+    formal_act_marker = bool(
+        re.search(
+            r"федеральн\w*\s+закон|закон\s+рф|постановлен(?:ие|ия|ием|ию|ии)|"
+            r"приказ\w*|кодекс\w*|указ(?:ом|а|у|е)(?:\s|№)|"
+            r"распоряжен\w*|нормативн\w*\s+акт",
+            context,
+        )
+    )
+    current_id = str(act.get("external_id") or "")
+    normalized_publication_title = _normalize_text(publication_title or "")
+    title_match = bool(
+        normalized_publication_title
+        and act_number
+        and re.search(
+            rf"(?<!\d){re.escape(act_number)}(?:-?[а-яa-z]{0,3})?(?!\d)",
+            normalized_publication_title,
+        )
+        and any(
+            _normalize_text(value) in normalized_publication_title
+            for value in date_matches
+            if value
+        )
+    )
+    local_signature = _normalize_text(page[max(0, start - 65):min(len(page), end + 65)])
+    signature_match = bool(
+        date_match
+        and re.search(r"москва.{0,60}кремль|кремль.{0,60}москва", local_signature)
+    )
+    if (current_id and publication_id and current_id == publication_id) or (
+        date_match and (title_match or signature_match)
+    ):
+        return "source_publication_reference", "Ссылка относится к самой публикации-поправке."
+
+    amendment = re.search(
+        r"(?:внести|вносятся|внесены|дополнить|дополняется|изложить|излагается|"
+        r"заменить|признать\s+утративш|исключить).{0,180}$",
+        before,
+    ) or re.search(
+        r"(?:изменения\s+в|изменение\s+в|в\s+части\s+изменения).{0,180}$",
+        before,
+    )
+    if amendment:
+        return "amendment_target", "Формальная ссылка сопровождается маркером внесения изменения."
+    if identity_match:
+        return (
+            "legal_act_reference",
+            "Реквизиты указывают на акт, но роль ссылки не является изменением.",
+        )
+    if not formal_act_marker:
+        return (
+            "numeric_collision",
+            "Совпало только число; рядом нет достаточных признаков реквизитов правового акта.",
+        )
+    return "uncertain_reference", "Номер похож на реквизит акта, но контекста недостаточно."
 
 
 def analyze_with_llm(
@@ -212,25 +458,28 @@ def analyze_with_llm(
 ) -> dict[str, Any]:
     """Ask the configured model for a review proposal; it never confirms a relation."""
     context = _analysis_context(text, mentions)
+    prompt_mentions = [
+        {
+            key: value
+            for key, value in mention.items()
+            if key != "quote"
+        }
+        | {"quote": mention["quote"][-160:]}
+        for mention in mentions
+        if mention.get("relation_role") in {"amendment_target", "uncertain_reference"}
+    ]
     limitations = _analysis_limitations(
         known_limitations or [], len(_full_analysis_context(text)) > _MAX_ANALYSIS_CHARS
     )
     schema = {
-        "affected_act_external_id": "string from supplied candidates",
-        "affected_act_title": "string",
-        "change_nature": "amendment|repeal|replacement|other|unclear",
-        "summary": "short Russian description, or unclear",
-        "change_basis": "specific provision and its effect, or unclear",
-        "source_quotes": [{"quote": "verbatim source text", "page": 1}],
-        "source_facts": [
-            {
-                "kind": "approved_regulation|effective_date|repealed_provision|other",
-                "fact": "one source-supported fact",
-                "quote": "verbatim source text",
-                "page": 1,
-            }
-        ],
-        "status": "needs_review",
+        "version": PUBLICATION_ANALYSIS_SCHEMA_VERSION,
+        "required_fields": PUBLICATION_ANALYSIS_JSON_SCHEMA["required"],
+        "source_quote_fields": PUBLICATION_ANALYSIS_JSON_SCHEMA["$defs"][
+            "_SourceQuote"
+        ]["required"],
+        "source_fact_fields": PUBLICATION_ANALYSIS_JSON_SCHEMA["$defs"][
+            "_SourceFact"
+        ]["required"],
     }
     prompt = {
         "publication": {
@@ -240,15 +489,32 @@ def analyze_with_llm(
         },
         "candidate_acts": candidate_acts,
         "candidate_act_context": {
-            "available": "only supplied identifiers and titles",
+            "available": "supplied identifiers, titles, number, act type, date, and authority",
             "full_consolidated_text_supplied": False,
         },
-        "detected_number_mentions": mentions,
+        "detected_number_mentions": prompt_mentions,
         "document_text": context,
         "known_limitations": limitations,
-        "required_json_shape": schema,
+        "response_contract": schema,
         "rules": [
             "Отвечай по-русски и только JSON без markdown.",
+            (
+                "classification обязательно: change_detected, not_relevant или "
+                "insufficient_information."
+            ),
+            "Всегда заполняй непустой summary как краткое объяснение результата анализа.",
+            (
+                "not_relevant означает явную нерелевантность; при нехватке метаданных "
+                "используй insufficient_information."
+            ),
+            (
+                "insufficient_information означает, что вывод по материалам сделать нельзя; "
+                "сохраняй change_nature=unclear."
+            ),
+            (
+                "change_detected допустим только при указании акта, основания и хотя бы "
+                "одной точной цитаты."
+            ),
             "Совпадение номера или названия не подтверждает юридическую связь.",
             "Выбирай затронутый акт только из candidate_acts; иначе используй пустую строку.",
             "Характер и описание опирай только на текст публикации.",
@@ -268,7 +534,9 @@ def analyze_with_llm(
         ],
     }
     analysis = openai_compatible_json(
-        "Ты помощник для предварительного анализа нормативных актов.", prompt
+        "Ты помощник для предварительного анализа нормативных актов.",
+        prompt,
+        response_schema=PUBLICATION_ANALYSIS_JSON_SCHEMA,
     )
     return _validate_analysis(
         analysis,
@@ -279,7 +547,12 @@ def analyze_with_llm(
     )
 
 
-def openai_compatible_json(system_prompt: str, user_payload: dict[str, Any]) -> dict[str, Any]:
+def openai_compatible_json(
+    system_prompt: str,
+    user_payload: dict[str, Any],
+    *,
+    response_schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Call a configured OpenAI-compatible provider and parse its JSON-object response."""
     settings = get_settings()
     api_key = settings.llm_api_key
@@ -289,10 +562,20 @@ def openai_compatible_json(system_prompt: str, user_payload: dict[str, Any]) -> 
         raise RuntimeError("Set LLM_API_KEY in .env")
     if not model:
         raise RuntimeError("Set LLM_MODEL in .env")
+    response_format: dict[str, Any] = {"type": "json_object"}
+    if response_schema and urlsplit(base_url).hostname == "api.openai.com":
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "publication_analysis",
+                "strict": True,
+                "schema": response_schema,
+            },
+        }
     payload = {
         "model": model,
         "stream": False,
-        "response_format": {"type": "json_object"},
+        "response_format": response_format,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
@@ -322,8 +605,21 @@ def openai_compatible_json(system_prompt: str, user_payload: dict[str, Any]) -> 
         raise RuntimeError(f"LLM request failed: {_error_text(exc)}") from None
 
     try:
-        content = result["choices"][0]["message"]["content"]
+        choice = result["choices"][0]
+        message = choice["message"]
+        finish_reason = choice.get("finish_reason")
+        if finish_reason == "length":
+            raise RuntimeError("LLM provider response was truncated (finish_reason=length)")
+        if finish_reason == "content_filter":
+            raise RuntimeError("LLM provider response was blocked by a content filter")
+        if message.get("refusal"):
+            raise RuntimeError("LLM provider refused the request")
+        content = message["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("LLM provider returned empty response content")
         parsed = json.loads(content)
+    except RuntimeError:
+        raise
     except (IndexError, KeyError, TypeError, json.JSONDecodeError) as exc:
         raise RuntimeError("LLM provider returned invalid JSON") from exc
     if not isinstance(parsed, dict):
@@ -402,11 +698,39 @@ def process_candidate_document(
         } else "extraction_failed"
 
     metadata["extracted_text"] = extracted.text
-    candidates = [{"external_id": act.external_id, "title": act.title} for act in watched_acts]
-    mentions = find_act_mentions(extracted.text, candidates)
+    candidates = [
+        {
+            "external_id": act.external_id,
+            "title": act.title,
+            "number": act.number or "",
+            "act_type": act.act_type or "",
+            "adopted_on": act.adopted_on.isoformat() if act.adopted_on else "",
+            "issuing_authority": act.issuing_authority or "",
+        }
+        for act in watched_acts
+    ]
+    mentions = find_act_mentions(
+        extracted.text,
+        candidates,
+        publication_id=publication_id,
+        publication_title=metadata.get("official_title"),
+    )
     metadata["detected_act_mentions"] = mentions
-    candidate_ids = set(metadata.get("candidate_act_external_ids", []))
-    candidate_ids.update(mention["act_external_id"] for mention in mentions)
+    prefilter_ids = metadata.get("prefilter_candidate_act_external_ids")
+    if prefilter_ids is None:
+        # Older failed rows stored OCR-derived matches here. Do not promote
+        # those stale number-only matches when retrying the same publication.
+        if "detected_act_mentions" in source_metadata:
+            prefilter_ids = []
+        else:
+            prefilter_ids = metadata.get("candidate_act_external_ids", [])
+        metadata["prefilter_candidate_act_external_ids"] = list(prefilter_ids)
+    candidate_ids = set(prefilter_ids)
+    candidate_ids.update(
+        mention["act_external_id"]
+        for mention in mentions
+        if mention["relation_role"] in {"amendment_target", "uncertain_reference"}
+    )
     metadata["candidate_act_external_ids"] = sorted(candidate_ids)
     candidate_acts = [act for act in candidates if act["external_id"] in candidate_ids]
     try:
@@ -492,48 +816,59 @@ def _validate_analysis(
     *,
     known_limitations: list[str] | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(analysis, dict):
-        raise RuntimeError("Local LLM response must be a JSON object")
+    try:
+        response = PublicationAnalysisResponse.model_validate(analysis)
+    except ValidationError as exc:
+        errors = [
+            {key: item[key] for key in ("loc", "type", "msg") if key in item}
+            for item in exc.errors(include_input=False)
+        ]
+        raise RuntimeError(
+            "LLM analysis schema validation failed: "
+            + json.dumps(errors, ensure_ascii=False)
+        ) from None
+    analysis = response.model_dump(mode="json")
+    classification = analysis["classification"]
     act_id = analysis.get("affected_act_external_id", "")
     if not isinstance(act_id, str):
-        raise RuntimeError("Local LLM affected_act_external_id must be a string")
+        raise RuntimeError("LLM analysis affected_act_external_id must be a string")
     acts_by_id = {act["external_id"]: act for act in candidate_acts}
     if act_id and act_id not in acts_by_id:
-        raise RuntimeError("Local LLM selected an act outside the supplied candidate list")
+        raise RuntimeError("LLM analysis selected an act outside the supplied candidate list")
     nature = analysis.get("change_nature", "unclear")
     if nature not in {"amendment", "repeal", "replacement", "other", "unclear"}:
-        raise RuntimeError("Local LLM returned an unsupported change_nature")
-    if nature != "unclear" and not act_id:
-        raise RuntimeError("Local LLM classified a change without identifying an affected act")
+        raise RuntimeError("LLM analysis returned an unsupported change_nature")
+    if classification == "change_detected" and (nature == "unclear" or not act_id):
+        raise RuntimeError("LLM analysis classified a change without identifying an affected act")
     if len(acts_by_id) == 1 and act_id and act_id != next(iter(acts_by_id)):
-        raise RuntimeError("Local LLM did not identify the sole supplied candidate act")
+        raise RuntimeError("LLM analysis did not identify the sole supplied candidate act")
     summary = analysis.get("summary")
     basis = analysis.get("change_basis", "")
     if not isinstance(summary, str) or not summary.strip():
-        raise RuntimeError("Local LLM returned an empty change summary")
+        raise RuntimeError("LLM analysis returned an empty change summary")
     if not isinstance(basis, str):
-        raise RuntimeError("Local LLM change_basis must be a string")
-    if nature != "unclear" and not basis.strip():
-        raise RuntimeError("Local LLM classified a change without stating its legal basis")
+        raise RuntimeError("LLM analysis change_basis must be a string")
+    if classification == "change_detected" and not basis.strip():
+        raise RuntimeError("LLM analysis classified a change without stating its legal basis")
     quotes = analysis.get("source_quotes", [])
     if not isinstance(quotes, list):
-        raise RuntimeError("Local LLM source_quotes must be a list")
+        raise RuntimeError("LLM analysis source_quotes must be a list")
     for evidence in quotes:
         if (
             not isinstance(evidence, dict)
             or not isinstance(evidence.get("quote"), str)
             or not evidence["quote"].strip()
         ):
-            raise RuntimeError("Local LLM returned malformed source evidence")
+            raise RuntimeError("LLM analysis returned malformed source evidence")
         page = evidence.get("page")
         pages = _split_pages(source_text)
         if not isinstance(page, int) or isinstance(page, bool) or page < 1 or page > len(pages):
-            raise RuntimeError("Local LLM returned an invalid source page number")
+            raise RuntimeError("LLM analysis returned an invalid source page number")
         if _normalize_text(evidence["quote"]) not in _normalize_text(pages[page - 1]):
-            raise RuntimeError("Local LLM returned a quote that is absent from the source text")
+            raise RuntimeError("LLM analysis returned a quote that is absent from the source text")
         evidence["publication_url"] = publication_url
-    if nature != "unclear" and not quotes:
-        raise RuntimeError("Local LLM classified a change without citing source evidence")
+    if classification == "change_detected" and not quotes:
+        raise RuntimeError("LLM analysis classified a change without citing source evidence")
     source_facts = _validated_source_facts(
         analysis.get("source_facts", []), source_text, publication_url
     )
@@ -557,6 +892,7 @@ def _validate_analysis(
         if "признать утратившими силу" in _normalize_text(evidence["quote"])
     ]
     return {
+        "classification": classification,
         "affected_act_external_id": act_id,
         "affected_act_title": acts_by_id.get(act_id, {}).get("title", ""),
         "affected_act_url": (
@@ -662,20 +998,20 @@ def _validated_source_facts(
     publication_url: str,
 ) -> list[dict[str, Any]]:
     if not isinstance(facts, list):
-        raise RuntimeError("Local LLM source_facts must be a list")
+        raise RuntimeError("LLM analysis source_facts must be a list")
     pages = _split_pages(source_text)
     validated = []
     allowed_kinds = {"approved_regulation", "effective_date", "repealed_provision", "other"}
     for fact in facts:
         if not isinstance(fact, dict) or fact.get("kind") not in allowed_kinds:
-            raise RuntimeError("Local LLM returned a malformed source fact")
+            raise RuntimeError("LLM analysis returned a malformed source fact")
         statement, quote, page = fact.get("fact"), fact.get("quote"), fact.get("page")
         if not isinstance(statement, str) or not statement.strip() or not isinstance(quote, str):
-            raise RuntimeError("Local LLM returned an incomplete source fact")
+            raise RuntimeError("LLM analysis returned an incomplete source fact")
         if not isinstance(page, int) or isinstance(page, bool) or page < 1 or page > len(pages):
-            raise RuntimeError("Local LLM source fact has an invalid page number")
+            raise RuntimeError("LLM analysis source fact has an invalid page number")
         if _normalize_text(quote) not in _normalize_text(pages[page - 1]):
-            raise RuntimeError("Local LLM source fact cites text absent from its source page")
+            raise RuntimeError("LLM analysis source fact cites text absent from its source page")
         validated.append(
             {
                 "kind": fact["kind"],
@@ -745,8 +1081,7 @@ def _extract_approval_facts(text: str, publication_url: str) -> list[dict[str, A
                 {
                     "kind": "approved_regulation",
                     "fact": (
-                        "В постановляющем пункте указано утверждение "
-                        "прилагаемого регулирования."
+                        "В постановляющем пункте указано утверждение прилагаемого регулирования."
                     ),
                     "quote": quote,
                     "page": page_number,

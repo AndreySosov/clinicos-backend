@@ -24,9 +24,10 @@ class JsonFixtureSource:
         from_date: date | None = None,
         through_date: date | None = None,
         watchlist: Sequence[LegalAct] = (),
+        catalog_acts: Sequence[LegalAct] = (),
         known_external_ids: frozenset[str] = frozenset(),
     ) -> SourceBatch:
-        del since, from_date, through_date, watchlist, known_external_ids
+        del since, from_date, through_date, watchlist, catalog_acts, known_external_ids
         data: dict[str, Any] = json.loads(self.path.read_text(encoding="utf-8"))
         result = []
         for item in data.get("publications", []):

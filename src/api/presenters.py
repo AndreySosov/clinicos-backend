@@ -9,9 +9,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from regulations.infrastructure.models import (
+    ClinicDocumentRegulatoryLinkRow,
     ClinicDocumentRow,
     ClinicDocumentVersionRow,
     DocumentChangeProposalRow,
+    LegalActRow,
     PublicationRow,
 )
 
@@ -44,6 +46,49 @@ def proposal_json(session: Session, proposal: DocumentChangeProposalRow) -> dict
         "before_text": proposal.before_text,
         "proposed_text": proposal.proposed_text,
         "rationale": proposal.rationale,
+        "change_operations": [
+            {
+                "type": "replace_text",
+                "before_text": proposal.before_text,
+                "after_text": proposal.proposed_text,
+                "reason": proposal.rationale,
+                "normative_basis": proposal.source_excerpt,
+                "source_url": publication.source_url if publication else None,
+            },
+            *[
+                {
+                    "type": output.get("operation_type"),
+                    "source_fragment": output.get("source_fragment"),
+                    "output_title": output.get("title"),
+                    "location": output.get("location"),
+                    "reason": output.get("rationale"),
+                    "normative_basis": output.get("normative_basis", []),
+                    "source_url": output.get("source_url"),
+                }
+                for output in (proposal.additional_outputs or [])
+                if isinstance(output, dict)
+            ],
+        ],
+        "additional_documents": [
+            {
+                "title": output.get("title"),
+                "operation_type": output.get("operation_type"),
+                "location": output.get("location"),
+                "rationale": output.get("rationale"),
+                "prepared_docx_available": bool(
+                    output.get("docx_path") and output.get("docx_sha256")
+                ),
+                "prepared_docx_url": (
+                    f"/api/proposals/{proposal.id}/outputs/{index}/docx"
+                    if output.get("docx_path")
+                    else None
+                ),
+                "approved_document_id": output.get("approved_document_id"),
+                "approved_version_id": output.get("approved_version_id"),
+            }
+            for index, output in enumerate(proposal.additional_outputs or [])
+            if isinstance(output, dict)
+        ],
         "source_excerpt": proposal.source_excerpt,
         "analysis_summary": analysis.get("summary"),
         "analysis_change_basis": analysis.get("change_basis"),
@@ -51,6 +96,9 @@ def proposal_json(session: Session, proposal: DocumentChangeProposalRow) -> dict
         "document_impact": document_impact,
         "decision_note": proposal.decision_note,
         "decided_at": proposal.decided_at.isoformat() if proposal.decided_at else None,
+        "decided_by_user_id": (
+            str(proposal.decided_by_user_id) if proposal.decided_by_user_id else None
+        ),
         "prepared_docx_available": bool(
             proposal.prepared_docx_path and proposal.prepared_docx_sha256
         ),
@@ -121,10 +169,35 @@ def document_json(
             .order_by(ClinicDocumentVersionRow.version_number.desc())
         )
     )
+    links_by_version: dict[UUID, list[ClinicDocumentRegulatoryLinkRow]] = {}
+    act_ids = set()
+    if versions:
+        links = session.scalars(
+            select(ClinicDocumentRegulatoryLinkRow)
+            .where(
+                ClinicDocumentRegulatoryLinkRow.organization_id == document.organization_id,
+                ClinicDocumentRegulatoryLinkRow.document_id == document.id,
+                ClinicDocumentRegulatoryLinkRow.document_version_id.in_(
+                    [version.id for version in versions]
+                ),
+            )
+            .order_by(ClinicDocumentRegulatoryLinkRow.created_at)
+        )
+        for link in links:
+            links_by_version.setdefault(link.document_version_id, []).append(link)
+            if link.act_id:
+                act_ids.add(link.act_id)
+    acts_by_id = {
+        act.id: act
+        for act in session.scalars(select(LegalActRow).where(LegalActRow.id.in_(act_ids)))
+    } if act_ids else {}
     return {
         "id": str(document.id),
         "external_key": document.external_key,
         "title": document.title,
+        "document_kind": document.document_kind,
+        "source_url": document.source_url,
+        "topic_tags": document.topic_tags,
         "regulatory_act_external_ids": document.regulatory_act_external_ids,
         "archived_at": document.archived_at.isoformat() if document.archived_at else None,
         "current_version": versions[0].version_number if versions else None,
@@ -136,6 +209,31 @@ def document_json(
                 "docx_sha256": version.docx_sha256,
                 "created_at": version.created_at.isoformat(),
                 "change_reason": version.change_reason,
+                "regulatory_analysis_status": version.regulatory_analysis_status,
+                "regulatory_analysis_error": version.regulatory_analysis_error,
+                "regulatory_links": [
+                    {
+                        "id": str(link.id),
+                        "act_external_id": acts_by_id[link.act_id].external_id
+                        if link.act_id in acts_by_id
+                        else None,
+                        "act_title": acts_by_id[link.act_id].title
+                        if link.act_id in acts_by_id
+                        else None,
+                        "legal_act_version_id": str(link.legal_act_version_id)
+                        if link.legal_act_version_id
+                        else None,
+                        "status": link.status,
+                        "method": link.method,
+                        "reference_text": link.reference_text,
+                        "article_refs": link.article_refs,
+                        "document_excerpt": link.document_excerpt,
+                        "legal_basis": link.legal_basis,
+                        "explanation": link.explanation,
+                        "uncertainty": link.uncertainty,
+                    }
+                    for link in links_by_version.get(version.id, [])
+                ],
                 "docx_url": (
                     f"/api/documents/{document.id}/versions/{version.version_number}/docx"
                     if version.docx_path

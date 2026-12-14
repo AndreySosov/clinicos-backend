@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import math
 import re
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -67,6 +69,11 @@ _STOP_WORDS = {
     "номер",
 }
 _EXPLICIT_NUMBER = re.compile(r"(?:№|\bN)\s*(\d{1,5})(?:-[А-ЯЁA-Z0-9]+)?", re.IGNORECASE)
+_NORMATIVE_PREFIX = re.compile(
+    r"^\s*(?:федеральный\s+закон|закон\s+рф|кодекс|приказ|постановление|"
+    r"распоряжение|указ|санитарные\s+правила|санпин|сп\s+\d)",
+    re.IGNORECASE,
+)
 _REGISTRATION_NOTICE = re.compile(
     r"\bзарегистрирован(?:а|о|ы)?\b", re.IGNORECASE
 )
@@ -79,6 +86,57 @@ _AUTHORITY_WORDS = {
     "российск",
     "федерац",
 }
+_PROFILE_ISSUER_TERMS = (
+    "министерств здравоохран",
+    "минздрав",
+    "росздравнадзор",
+    "роспотребнадзор",
+    "роскомнадзор",
+    "роструд",
+    "главный государственный санитарный врач",
+)
+_PROFILE_SUBJECT_TERMS = (
+    "медицин",
+    "здравоохран",
+    "косметолог",
+    "косметическ",
+    "персональн данн",
+    "санитар",
+    "эпидемиолог",
+    "лекарствен",
+    "медицинск издел",
+    "медицинск документац",
+    "трудов",
+    "охрана труд",
+    "защите прав потребител",
+    "реклам медицин",
+    "пожарн безопасност",
+    "лицензирован",
+    "лицензион",
+)
+_CATEGORY_TERMS = {
+    "medical_general": ("медицин", "здравоохран", "клиник"),
+    "cosmetology": ("косметолог", "косметическ"),
+    "personal_data": ("персональн данн", "персональн информац"),
+    "sanitary": ("санитар", "эпидемиолог"),
+    "medical_equipment_and_drugs": (
+        "медицинск издел", "медицинск оборудован", "лекарствен", "фармацевт"
+    ),
+    "medical_documents": ("медицинск документац", "медицинск карт", "медицинск форм"),
+    "employment": ("трудов", "охрана труд", "работник", "рабочем месте"),
+    "advertising_and_consumer_protection": (
+        "реклам", "защите прав потребител", "потребител", "платных услуг"
+    ),
+    "fire_safety": ("пожарн безопасност", "пожарн", "противопожар"),
+    "business_general": ("лицензирован", "лицензион", "лицензи"),
+}
+_CLEARLY_UNRELATED_TERMS = (
+    "содержания автомобильных дорог",
+    "эксплуатации автомобильных дорог",
+    "железнодорожного транспорта",
+    "морских портов",
+)
+_INACTIVE_LEGAL_STATUSES = {"repealed", "expired", "not_in_force", "historical"}
 _SUMMARY = re.compile(r"Показаны на странице:\s*с\s*(\d+)\s*по\s*(\d+)\s*из\s*(\d+)")
 _EMPTY_ARCHIVE = re.compile(r"\bДокументы\s+не\s+найдены\b", re.IGNORECASE)
 
@@ -169,6 +227,7 @@ class PravoPublicationSource:
         from_date: date | None = None,
         through_date: date | None = None,
         watchlist: Sequence[LegalAct] = (),
+        catalog_acts: Sequence[LegalAct] = (),
         known_external_ids: frozenset[str] = frozenset(),
     ) -> SourceBatch:
         today = datetime.now(UTC).astimezone(MOSCOW_TZ).date()
@@ -185,14 +244,15 @@ class PravoPublicationSource:
 
         publications: list[SourcePublication] = []
         processed_ids = set(known_external_ids)
+        triage_counts: Counter[str] = Counter()
+        triage_reasons: Counter[str] = Counter()
         coverage_through: date | None = None
         coverage_state = "source_reported_complete"
         coverage_messages = [
             "Пагинация сошлась с total, сообщённым порталом; независимая "
             "полнота источника не доказана.",
-            "Оригиналы PDF получаются только после предварительного отбора по "
-            "заголовочным реквизитам, органу и тематическим словам watchlist; "
-            "это неполный охват содержания и он не доказывает отсутствие изменений.",
+            "Заголовок каждой новой публикации классифицирован; все записи "
+            "сохранены, PDF получен только для релевантных и неопределённых.",
         ]
         if since is None and from_date is None:
             coverage_messages.append(
@@ -208,15 +268,91 @@ class PravoPublicationSource:
             candidates = []
             for item in day_items:
                 if item.publication_id in processed_ids:
+                    triage_counts["already_known"] += 1
                     continue
-                matching_acts = _candidate_acts(item.title, watchlist)
-                if matching_acts:
-                    reasons = _candidate_reasons(item.title, matching_acts)
-                    candidates.append((item, matching_acts, reasons))
-                    processed_ids.add(item.publication_id)
+                triage_counts["listed_new"] += 1
+                eligible_catalog = [
+                    act
+                    for act in catalog_acts
+                    if act.legal_status not in _INACTIVE_LEGAL_STATUSES
+                ]
+                matching_watchlist = _candidate_acts(item.title, watchlist)
+                matching_catalog = _candidate_acts(item.title, eligible_catalog)
+                matching_acts = _unique_acts([*matching_watchlist, *matching_catalog])
+                profile_categories = _profile_categories(item.title)
+                if matching_watchlist:
+                    triage_status = "candidate"
+                    reason = "watchlist_title_match"
+                elif matching_catalog:
+                    triage_status = "candidate"
+                    reason = "catalog_title_match"
+                elif profile_categories:
+                    triage_status = "candidate"
+                    reason = "profile_category_title_match:" + ",".join(profile_categories)
+                elif _is_clearly_unrelated(item.title):
+                    triage_status = "irrelevant"
+                    reason = "explicit_unrelated_domain_title_match"
+                elif _is_normative_title(item.title):
+                    triage_status = "uncertain"
+                    reason = "normative_title_without_catalog_or_profile_match"
+                else:
+                    triage_status = "uncertain"
+                    reason = "insufficient_metadata_for_classification"
+                triage_counts[triage_status] += 1
+                triage_reasons[reason] += 1
+                candidate_reasons = _candidate_reasons(item.title, matching_acts)
+                candidate_priority = (
+                    "watchlist"
+                    if matching_watchlist
+                    else "catalog"
+                    if matching_acts
+                    else "profile_candidate"
+                    if profile_categories
+                    else "uncertain"
+                )
+                processed_ids.add(item.publication_id)
+                candidates.append(
+                    (
+                        item,
+                        matching_acts,
+                        candidate_reasons,
+                        triage_status,
+                        reason,
+                        candidate_priority,
+                    )
+                )
 
-            for item, matching_acts, candidate_reasons in candidates:
-                pdf_url, pdf_bytes, content_type = self._fetch_original(item)
+            for (
+                item,
+                matching_acts,
+                candidate_reasons,
+                triage_status,
+                reason,
+                candidate_priority,
+            ) in candidates:
+                document_fetched = triage_status != "irrelevant"
+                original_fetch_error = None
+                if document_fetched:
+                    try:
+                        pdf_url, payload, content_type = self._fetch_original(item)
+                        payload_kind = "official_document"
+                    except Exception as exc:
+                        # Preserve this archive item even when its full text is
+                        # temporarily unavailable; never drop the rest of the day.
+                        pdf_url = None
+                        content_type = "application/json"
+                        payload = _archive_listing_payload(item, current_date)
+                        payload_kind = "official_archive_listing_record"
+                        document_fetched = False
+                        original_fetch_error = {
+                            "code": type(exc).__name__,
+                            "message": str(exc)[:500],
+                        }
+                else:
+                    pdf_url = None
+                    content_type = "application/json"
+                    payload = _archive_listing_payload(item, current_date)
+                    payload_kind = "official_archive_listing_record"
                 publications.append(
                     SourcePublication(
                         source_name=self.name,
@@ -232,17 +368,31 @@ class PravoPublicationSource:
                             "listing_url": _listing_url(current_date, 1),
                             "pdf_url": pdf_url,
                             "pdf_content_type": content_type,
+                            "document_fetched": document_fetched,
+                            "document_fetch_status": (
+                                "failed" if original_fetch_error else "complete"
+                            ) if triage_status != "irrelevant" else "not_required",
+                            "document_fetch_error": original_fetch_error,
+                            "source_payload_kind": payload_kind,
                             "retrieved_at": datetime.now(UTC).isoformat(),
                             "document_form": _document_form(item.title),
+                            "triage_status": triage_status,
+                            "classification_reason": reason,
+                            "candidate_priority": candidate_priority,
                             "candidate_act_external_ids": [
                                 act.external_id for act in matching_acts
                             ],
+                            "prefilter_candidate_act_external_ids": [
+                                act.external_id for act in matching_acts
+                            ],
                             "candidate_reasons": candidate_reasons,
-                            "prefilter_scope": "title_metadata_issuer_topic",
+                            "prefilter_scope": "watchlist_catalog_categories_profile_title_triage",
                             "prefilter_complete": False,
-                            "relation_state": "needs_review",
+                            "relation_state": (
+                                "needs_review" if triage_status != "irrelevant" else "unlinked"
+                            ),
                         },
-                        payload=pdf_bytes,
+                        payload=payload,
                     )
                 )
 
@@ -266,6 +416,12 @@ class PravoPublicationSource:
             coverage_messages.append(
                 f"Текущая дата {today} просмотрена предварительно и будет повторно проверена."
             )
+        if triage_counts:
+            summary = {
+                "triage": dict(triage_counts),
+                "reasons": dict(triage_reasons.most_common(8)),
+            }
+            coverage_messages.append("Триаж: " + json.dumps(summary, ensure_ascii=False))
         return SourceBatch(
             publications=tuple(publications),
             coverage_start=start,
@@ -451,6 +607,12 @@ def _candidate_acts(title: str, watchlist: Sequence[LegalAct]) -> list[LegalAct]
     # numbers such as 736 repeat across authorities and subjects.
     title_scope = _candidate_title_scope(title)
     title_words = _words(title_scope)
+    title_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(title_scope)}
+    title_authority = _authority_tokens(title_scope)
+    title_categories = set(_profile_categories(title_scope)) - {
+        "profile_issuer",
+        "profile_subject",
+    }
     candidates = []
     for act in watchlist:
         act_words = _words(act.title)
@@ -461,9 +623,69 @@ def _candidate_acts(title: str, watchlist: Sequence[LegalAct]) -> list[LegalAct]
         )
         authority_match = bool(_authority_tokens(act.title) & _authority_tokens(title))
         authority_and_topic = authority_match and len(shared) >= 2
-        if topical_match or authority_and_topic:
+        category_and_topic = bool(title_categories.intersection(act.categories)) and len(
+            shared
+        ) >= 2
+        act_numbers = _act_numbers(act)
+        number_and_authority = bool(act_numbers & title_numbers) and bool(
+            _authority_tokens(act.title) & title_authority
+        )
+        if topical_match or authority_and_topic or number_and_authority or category_and_topic:
             candidates.append(act)
     return candidates
+
+
+def _unique_acts(acts: Sequence[LegalAct]) -> list[LegalAct]:
+    by_id: dict[str, LegalAct] = {}
+    for act in acts:
+        by_id.setdefault(act.external_id, act)
+    return list(by_id.values())
+
+
+def _is_profile_normative_candidate(title: str) -> bool:
+    return bool(_is_normative_title(title) and _profile_categories(title))
+
+
+def _is_normative_title(title: str) -> bool:
+    title_scope = _candidate_title_scope(title)
+    normalized = title_scope.lower().replace("ё", "е")
+    return bool(_NORMATIVE_PREFIX.search(normalized))
+
+
+def _profile_categories(title: str) -> tuple[str, ...]:
+    normalized = _candidate_title_scope(title).lower().replace("ё", "е")
+    matched = []
+    if any(term in normalized for term in _PROFILE_ISSUER_TERMS):
+        matched.append("profile_issuer")
+    for category, terms in _CATEGORY_TERMS.items():
+        if any(term in normalized for term in terms):
+            matched.append(category)
+    if any(term in normalized for term in _PROFILE_SUBJECT_TERMS):
+        matched.append("profile_subject")
+    return tuple(dict.fromkeys(matched))
+
+
+def _is_clearly_unrelated(title: str) -> bool:
+    normalized = _candidate_title_scope(title).lower().replace("ё", "е")
+    has_clinic_signal = bool(_profile_categories(normalized))
+    return not has_clinic_signal and any(
+        term in normalized for term in _CLEARLY_UNRELATED_TERMS
+    )
+
+
+def _archive_listing_payload(item: _ArchiveItem, published_on: date) -> bytes:
+    return json.dumps(
+        {
+            "official_publication_id": item.publication_id,
+            "official_title": item.title,
+            "page_url": item.page_url,
+            "published_on": published_on.isoformat(),
+            "record_type": "official_archive_listing_entry",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
 
 
 def _candidate_reasons(title: str, acts: Sequence[LegalAct]) -> dict[str, list[str]]:
@@ -471,21 +693,37 @@ def _candidate_reasons(title: str, acts: Sequence[LegalAct]) -> dict[str, list[s
     title_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(title_scope)}
     title_words = _words(title_scope)
     title_authority = _authority_tokens(title_scope)
+    title_categories = set(_profile_categories(title_scope)) - {
+        "profile_issuer",
+        "profile_subject",
+    }
     reasons: dict[str, list[str]] = {}
     for act in acts:
-        act_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(act.title)}
-        if act.external_id.isdigit() and len(act.external_id) <= 5:
-            act_numbers.add(act.external_id)
+        act_numbers = _act_numbers(act)
         shared_topics = _words(act.title) & title_words
         matches: list[str] = []
         if act_numbers & title_numbers:
             matches.append("act_number_in_title")
         if title_authority & _authority_tokens(act.title):
             matches.append("issuing_authority_in_title")
+        shared_categories = title_categories.intersection(act.categories)
+        if shared_categories:
+            matches.append("shared_catalog_categories:" + ",".join(sorted(shared_categories)))
         if len(shared_topics) >= 2:
             matches.append("shared_topic_terms:" + ",".join(sorted(shared_topics)))
         reasons[act.external_id] = matches
     return reasons
+
+
+def _act_numbers(act: LegalAct) -> set[str]:
+    numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(act.title)}
+    if act.number:
+        match = re.search(r"\d{1,5}", act.number)
+        if match:
+            numbers.add(match.group())
+    if act.external_id.isdigit() and len(act.external_id) <= 5:
+        numbers.add(act.external_id)
+    return numbers
 
 
 def _candidate_title_scope(title: str) -> str:

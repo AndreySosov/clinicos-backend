@@ -12,19 +12,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
-import pytest
 import uvicorn
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
 
 import main
+from api.authentication import create_access_session
 from regulations import clinic_workflow
 from regulations.clinic_workflow import (
+    DEFAULT_ORGANIZATION_ID,
     DEMO_ACT_ID,
     DEMO_DOCUMENT_TITLE,
-    create_document_proposals,
+    prepare_proposals_after_source_analysis,
     seed_demo_data,
 )
 from regulations.domain import LegalAct
@@ -37,7 +37,9 @@ from regulations.infrastructure.models import (
     Base,
     ClinicDocumentVersionRow,
     DocumentChangeProposalRow,
+    OrganizationRow,
     PublicationRow,
+    UserRow,
 )
 from regulations.infrastructure.storage import FileArtifactStore
 
@@ -48,6 +50,7 @@ CASE_736_TITLE = (
 )
 PDF_659 = Path(__file__).parent / "fixtures" / "legal_source" / f"{CASE_659}.pdf"
 SOURCE_URL = f"http://publication.pravo.gov.ru/document/{CASE_659}"
+_TEST_BEARER_TOKEN: str | None = None
 
 
 def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
@@ -59,9 +62,8 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
         monkeypatch.setenv("CLINICOS_TESSDATA_DIR", str(repository_root / tessdata_dir))
     monkeypatch.setenv("CLINICOS_DATA_DIR", str(tmp_path))
     engine = create_engine(
-        "sqlite://",
+        f"sqlite:///{tmp_path / 'offline-e2e.db'}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
     artifact_store = FileArtifactStore(tmp_path / "artifacts")
@@ -135,11 +137,42 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
             ],
         }
 
+    def deterministic_impact(_system, payload):
+        facts = payload["verified_source_facts"]
+        fact = facts[0]
+        excerpt = next(part for part in payload["document"]["text"].split("\n\n") if part.strip())
+        return {
+            "impact_status": "affected",
+            "affected_act_external_id": payload["changed_act_external_id"],
+            "publication_external_id": payload["publication"]["id"],
+            "document_version_id": payload["document"]["version_id"],
+            "change_basis_type": "confirmed_contradiction",
+            "changed_provision": fact["quote"],
+            "source_fact_indexes": [fact["index"]],
+            "document_excerpt": excerpt,
+            "explanation": "Offline synthetic positive impact.",
+            "uncertainty_reason": "",
+        }
+
     monkeypatch.setattr(clinic_workflow, "openai_compatible_json", deterministic_proposal)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
 
     with Session(engine) as session:
         act, document = seed_demo_data(session, artifact_store)
+        organization = session.get(OrganizationRow, DEFAULT_ORGANIZATION_ID)
+        assert organization is not None
+        user = UserRow(
+            id=uuid4(),
+            organization_id=organization.id,
+            email="offline-e2e@clinicos.local",
+            password_hash="unused-in-test-session",
+            is_active=True,
+            created_at=datetime.now(UTC),
+        )
+        session.add(user)
+        session.flush()
+        global _TEST_BEARER_TOKEN
+        _TEST_BEARER_TOKEN = create_access_session(session, user)
         publication = _publication(original_pdf, original_digest)
         session.add(publication)
         session.flush()
@@ -169,7 +202,12 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
         assert metadata["analysis_status"] == "completed"
         assert not metadata.get("analysis_error")
 
-        proposals = create_document_proposals(session, publication, artifact_store)
+        proposals = prepare_proposals_after_source_analysis(
+            session,
+            publication,
+            artifact_store,
+            impact_analyzer=deterministic_impact,
+        )
         assert len(proposals) == 1
         proposal = proposals[0]
         session.commit()
@@ -308,10 +346,14 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
                 external_id=f"offline-reject-{uuid4()}",
             )
             rejected_publication.source_metadata["change_analysis"] = analysis
+            rejected_publication.source_metadata["analysis_status"] = "completed"
             session.add(rejected_publication)
             session.flush()
-            rejected_proposal = create_document_proposals(
-                session, rejected_publication, artifact_store
+            rejected_proposal = prepare_proposals_after_source_analysis(
+                session,
+                rejected_publication,
+                artifact_store,
+                impact_analyzer=deterministic_impact,
             )[0]
             session.commit()
             rejected_id = rejected_proposal.id
@@ -341,6 +383,7 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
                 external_id=f"offline-invalid-{uuid4()}",
             )
             invalid_publication.source_metadata["change_analysis"] = analysis
+            invalid_publication.source_metadata["analysis_status"] = "completed"
             session.add(invalid_publication)
             session.flush()
             invalid_publication_id = invalid_publication.id
@@ -360,9 +403,21 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
                     "source_fact_indexes": [0],
                 },
             )
-            with pytest.raises(RuntimeError, match="нет в текущей версии документа"):
-                create_document_proposals(session, invalid_publication, artifact_store)
-            session.rollback()
+            assert (
+                prepare_proposals_after_source_analysis(
+                    session,
+                    invalid_publication,
+                    artifact_store,
+                    impact_analyzer=deterministic_impact,
+                )
+                == []
+            )
+            assert invalid_publication.source_metadata.get("document_proposal_error")
+            assert (
+                invalid_publication.source_metadata["document_impacts"][0]["impact_status"]
+                == "affected"
+            )
+            session.commit()
 
         with Session(engine) as session:
             assert (
@@ -393,7 +448,7 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
             )
             assert error_state == "analysis_failed"
             assert error_metadata["analysis_error"]["message"] == (
-                "Set LLM_API_KEY in .env"
+                "Не задан LLM_API_KEY в конфигурации backend."
             )
             source_publication.source_metadata = error_metadata
             source_publication.processing_state = error_state
@@ -435,6 +490,7 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
         server.should_exit = True
         server_thread.join(timeout=3)
         engine.dispose()
+        _TEST_BEARER_TOKEN = None
 
 
 def _publication(path: Path, digest: str, external_id: str = CASE_659) -> PublicationRow:
@@ -471,7 +527,7 @@ def _wait_for_http(base_url: str) -> None:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
-            _get(f"{base_url}/api/proposals")
+            _get(f"{base_url}/health")
             return
         except OSError:
             time.sleep(0.05)
@@ -479,20 +535,20 @@ def _wait_for_http(base_url: str) -> None:
 
 
 def _get(url: str) -> str:
-    with urllib.request.urlopen(url, timeout=5) as response:
+    with urllib.request.urlopen(_authorized_request(url), timeout=5) as response:
         return response.read().decode("utf-8")
 
 
 def _get_response(url: str):
     no_redirect = urllib.request.build_opener(_NoRedirect())
     try:
-        return no_redirect.open(url, timeout=5)
+        return no_redirect.open(_authorized_request(url), timeout=5)
     except urllib.error.HTTPError as error:
         return error
 
 
 def _get_bytes(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=5) as response:
+    with urllib.request.urlopen(_authorized_request(url), timeout=5) as response:
         return response.read()
 
 
@@ -500,7 +556,7 @@ def _post_json(url: str, values: dict[str, str]):
     request = urllib.request.Request(
         url,
         data=json.dumps(values).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=_auth_headers({"Content-Type": "application/json"}),
         method="POST",
     )
     no_redirect = urllib.request.build_opener(_NoRedirect())
@@ -540,7 +596,7 @@ def _post_multipart(url: str, fields: dict[str, str], filename: str, content: by
     request = urllib.request.Request(
         url,
         data=b"".join(chunks),
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        headers=_auth_headers({"Content-Type": f"multipart/form-data; boundary={boundary}"}),
         method="POST",
     )
     no_redirect = urllib.request.build_opener(_NoRedirect())
@@ -548,6 +604,17 @@ def _post_multipart(url: str, fields: dict[str, str], filename: str, content: by
         return no_redirect.open(request, timeout=5)
     except urllib.error.HTTPError as error:
         return error
+
+
+def _authorized_request(url: str) -> urllib.request.Request:
+    return urllib.request.Request(url, headers=_auth_headers())
+
+
+def _auth_headers(headers: dict[str, str] | None = None) -> dict[str, str]:
+    values = dict(headers or {})
+    if _TEST_BEARER_TOKEN:
+        values["Authorization"] = f"Bearer {_TEST_BEARER_TOKEN}"
+    return values
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

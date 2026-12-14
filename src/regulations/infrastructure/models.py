@@ -30,6 +30,59 @@ class LegalActRow(Base):
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     external_id: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     title: Mapped[str] = mapped_column(String(1000), nullable=False)
+    act_type: Mapped[str | None] = mapped_column(String(80))
+    number: Mapped[str | None] = mapped_column(String(100))
+    adopted_on: Mapped[date | None] = mapped_column(Date)
+    issuing_authority: Mapped[str | None] = mapped_column(String(500))
+    jurisdiction: Mapped[str] = mapped_column(String(30), nullable=False, default="federal")
+    categories: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    article_refs: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    official_source_url: Mapped[str | None] = mapped_column(String(2000))
+    legal_status: Mapped[str] = mapped_column(String(40), nullable=False, default="unknown")
+    verification_status: Mapped[str] = mapped_column(
+        String(50), nullable=False, default="unverified"
+    )
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LegalActVersionRow(Base):
+    __tablename__ = "legal_act_versions"
+    __table_args__ = (
+        UniqueConstraint("act_id", "content_sha256", name="uq_legal_act_version_hash"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    act_id: Mapped[UUID] = mapped_column(ForeignKey("legal_acts.id"), nullable=False, index=True)
+    valid_from: Mapped[date | None] = mapped_column(Date)
+    valid_through: Mapped[date | None] = mapped_column(Date)
+    text_content: Mapped[str | None] = mapped_column(Text)
+    original_path: Mapped[str | None] = mapped_column(String(2000))
+    source_url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    retrieved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    verification_status: Mapped[str] = mapped_column(String(40), nullable=False)
+    completeness_status: Mapped[str] = mapped_column(String(40), nullable=False)
+    version_kind: Mapped[str] = mapped_column(String(40), nullable=False)
+
+
+class LegalActRelationRow(Base):
+    __tablename__ = "legal_act_relations"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_act_id", "target_act_id", "relation_type", name="uq_legal_act_relation"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    source_act_id: Mapped[UUID] = mapped_column(
+        ForeignKey("legal_acts.id"), nullable=False, index=True
+    )
+    target_act_id: Mapped[UUID] = mapped_column(
+        ForeignKey("legal_acts.id"), nullable=False, index=True
+    )
+    relation_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    source_url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class WatchlistRow(Base):
@@ -135,6 +188,8 @@ class ClinicDocumentRow(Base):
     )
     external_key: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
+    document_kind: Mapped[str] = mapped_column(String(40), nullable=False, default="internal")
+    source_url: Mapped[str | None] = mapped_column(String(2000))
     topic_tags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     regulatory_act_external_ids: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list
@@ -156,8 +211,44 @@ class ClinicDocumentVersionRow(Base):
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     docx_path: Mapped[str | None] = mapped_column(String(2000))
     docx_sha256: Mapped[str | None] = mapped_column(String(64))
+    regulatory_analysis_status: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="not_started"
+    )
+    regulatory_analysis_error: Mapped[dict | None] = mapped_column(JSON)
+    regulatory_analysis_result: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     change_reason: Mapped[str | None] = mapped_column(Text)
+
+
+class ClinicDocumentRegulatoryLinkRow(Base):
+    __tablename__ = "clinic_document_regulatory_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "document_version_id", "dedupe_key", name="uq_clinic_doc_reg_link_version_dedupe"
+        ),
+        Index("ix_clinic_doc_reg_links_org_document", "organization_id", "document_id"),
+        Index("ix_clinic_doc_reg_links_version", "document_version_id"),
+        Index("ix_clinic_doc_reg_links_act", "act_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id"), nullable=False)
+    document_id: Mapped[UUID] = mapped_column(ForeignKey("clinic_documents.id"), nullable=False)
+    document_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("clinic_document_versions.id"), nullable=False
+    )
+    act_id: Mapped[UUID | None] = mapped_column(ForeignKey("legal_acts.id"))
+    legal_act_version_id: Mapped[UUID | None] = mapped_column(ForeignKey("legal_act_versions.id"))
+    status: Mapped[str] = mapped_column(String(40), nullable=False)
+    method: Mapped[str] = mapped_column(String(20), nullable=False)
+    reference_text: Mapped[str | None] = mapped_column(Text)
+    article_refs: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    document_excerpt: Mapped[str | None] = mapped_column(Text)
+    legal_basis: Mapped[str | None] = mapped_column(Text)
+    explanation: Mapped[str | None] = mapped_column(Text)
+    uncertainty: Mapped[str | None] = mapped_column(Text)
+    dedupe_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class DocumentChangeProposalRow(Base):
@@ -180,7 +271,9 @@ class DocumentChangeProposalRow(Base):
     source_excerpt: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
     prepared_docx_path: Mapped[str | None] = mapped_column(String(2000))
     prepared_docx_sha256: Mapped[str | None] = mapped_column(String(64))
+    additional_outputs: Mapped[list[dict] | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    decided_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
     decision_note: Mapped[str | None] = mapped_column(Text)

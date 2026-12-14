@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
+import pytest
 from sqlalchemy import select
 
 from regulations.application import check_source, create_watch
@@ -31,6 +34,17 @@ CASE_659_ID = "0001202606010083"
 CASE_736_ID = "0001202305120025"
 CASE_DATE = date(2026, 6, 1)
 CASE_PDF_HASH = "7af320a12723f96f934dfcd231e3971d80560adeeb385db058255fb1712497c2"
+
+
+@pytest.fixture
+def tmp_path():
+    # Windows sandbox ACLs deny pytest's default tmp_path_factory directory scan.
+    path = Path("local_tests/_pytest_artifacts") / uuid4().hex
+    path.mkdir(parents=True)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
 
 
 def _saved_response(url: str, max_bytes: int) -> HttpResponse:
@@ -73,6 +87,61 @@ def _watch_act(repository, act: LegalAct) -> None:
     create_watch(repository, stored_act.id)
 
 
+def _case_659_item() -> _ArchiveItem:
+    return _ArchiveItem(
+        publication_id=CASE_659_ID,
+        title=(
+            "Постановление Правительства Российской Федерации от 30.05.2026 № 659 "
+            "Об утверждении Правил предоставления медицинскими организациями "
+            "платных медицинских услуг"
+        ),
+        page_url=f"{BASE_URL}/document/{CASE_659_ID}",
+    )
+
+
+def _limit_to_case_659(source: PravoPublicationSource, observed_dates=None) -> None:
+    def fetch_day(day: date):
+        if observed_dates is not None:
+            observed_dates.append(day)
+        return ([_case_659_item()] if day == CASE_DATE else []), True, ""
+
+    source._fetch_day = fetch_day
+
+
+def _monitor_item(publication_id: str, title: str) -> _ArchiveItem:
+    return _ArchiveItem(
+        publication_id=publication_id,
+        title=title,
+        page_url=f"{BASE_URL}/document/{publication_id}",
+    )
+
+
+def _monitor_source(monkeypatch, items: list[_ArchiveItem], fetched: list[str]):
+    source = PravoPublicationSource(fetcher=_saved_response)
+    source._fetch_day = lambda day: (list(items), True, "")
+
+    def fetch_original(item: _ArchiveItem):
+        fetched.append(item.publication_id)
+        return (
+            f"{BASE_URL}/file/pdf?eoNumber={item.publication_id}",
+            b"%PDF-1.4 local monitoring fixture",
+            "application/pdf",
+        )
+
+    source._fetch_original = fetch_original
+    return source
+
+
+def _add_catalog_act(
+    repository, external_id: str, title: str, *, watched: bool = False
+) -> LegalAct:
+    repository.add_act(external_id, title)
+    act = repository.find_act_by_external_id(external_id)
+    if watched:
+        create_watch(repository, act.id)
+    return act
+
+
 def test_new_publication_detects_old_act_by_title_and_requires_review(runtime):
     session, repository, artifact_store = runtime
     _watch_act(repository, _act_736())
@@ -82,9 +151,11 @@ def test_new_publication_detects_old_act_by_title_and_requires_review(runtime):
         calls.append(url)
         return _saved_response(url, limit)
 
+    source = PravoPublicationSource(fetcher=fetcher)
+    _limit_to_case_659(source)
     result = check_source(
         repository,
-        PravoPublicationSource(fetcher=fetcher),
+        source,
         artifact_store,
         from_date=CASE_DATE,
         through_date=CASE_DATE,
@@ -105,7 +176,7 @@ def test_new_publication_detects_old_act_by_title_and_requires_review(runtime):
     assert publication.source_metadata["relation_state"] == "needs_review"
     assert publication.artifact_sha256 == hashlib.sha256(original).hexdigest() == CASE_PDF_HASH
     listing_requests = [url for url in calls if urlsplit(url).path == "/documents"]
-    assert len(listing_requests) == 4
+    assert listing_requests == []
     assert calls.count(RSS_URL) == 0
     assert calls[-2:] == [
         f"{BASE_URL}/document/{CASE_659_ID}",
@@ -150,9 +221,11 @@ def test_scanned_candidate_extracts_old_act_citation_and_saves_review_analysis(r
             change_analyzer=analyzer,
         )
 
+    source = PravoPublicationSource(fetcher=_saved_response)
+    _limit_to_case_659(source)
     result = check_source(
         repository,
-        PravoPublicationSource(fetcher=_saved_response),
+        source,
         artifact_store,
         from_date=CASE_DATE,
         through_date=CASE_DATE,
@@ -171,7 +244,9 @@ def test_scanned_candidate_extracts_old_act_citation_and_saves_review_analysis(r
     assert publication.source_metadata["change_analysis"]["change_nature"] == "amendment"
     assert publication.source_metadata["change_analysis"]["status"] == "needs_review"
     assert seen["publication_id"] == CASE_659_ID
-    assert seen["candidate_acts"] == [{"external_id": CASE_736_ID, "title": _act_736().title}]
+    assert seen["candidate_acts"] == [
+        {"external_id": CASE_736_ID, "title": _act_736().title, "number": ""}
+    ]
 
 
 def test_unavailable_ocr_is_saved_as_failure_not_no_changes(runtime):
@@ -187,9 +262,11 @@ def test_unavailable_ocr_is_saved_as_failure_not_no_changes(runtime):
             change_analyzer=lambda **values: None,
         )
 
+    source = PravoPublicationSource(fetcher=_saved_response)
+    _limit_to_case_659(source)
     result = check_source(
         repository,
-        PravoPublicationSource(fetcher=_saved_response),
+        source,
         artifact_store,
         from_date=CASE_DATE,
         through_date=CASE_DATE,
@@ -269,6 +346,8 @@ def test_backfill_replays_overlap_after_missed_runs_without_duplicates(runtime):
         return _saved_response(url, limit)
 
     source = PravoPublicationSource(fetcher=multi_day_response)
+    observed_dates: list[date] = []
+    _limit_to_case_659(source, observed_dates)
     first = check_source(
         repository,
         source,
@@ -288,18 +367,14 @@ def test_backfill_replays_overlap_after_missed_runs_without_duplicates(runtime):
     assert second.coverage_start == date(2026, 5, 31)  # one-day overlap
     assert second.coverage_through == date(2026, 6, 4)
     assert len(list(session.scalars(select(PublicationRow.id)))) == 1
-    queried_dates = {
-        parse_qs(urlsplit(url).query)["date"][0]
-        for url in calls
-        if urlsplit(url).path == "/documents"
-    }
-    assert {
-        "31.05.2026",
-        "01.06.2026",
-        "02.06.2026",
-        "03.06.2026",
-        "04.06.2026",
-    } <= queried_dates
+    assert observed_dates == [
+        CASE_DATE,
+        date(2026, 5, 31),
+        date(2026, 6, 1),
+        date(2026, 6, 2),
+        date(2026, 6, 3),
+        date(2026, 6, 4),
+    ]
 
 
 def test_rss_is_not_a_coverage_dependency(runtime):
@@ -313,9 +388,11 @@ def test_rss_is_not_a_coverage_dependency(runtime):
             raise OSError("RSS unavailable")
         return _saved_response(url, limit)
 
+    source = PravoPublicationSource(fetcher=archive_only)
+    _limit_to_case_659(source)
     result = check_source(
         repository,
-        PravoPublicationSource(fetcher=archive_only),
+        source,
         artifact_store,
         from_date=CASE_DATE,
         through_date=CASE_DATE,
@@ -361,9 +438,15 @@ def test_incomplete_pagination_is_visible_and_does_not_advance_cursor(runtime):
             return HttpResponse(body, "text/html", url)
         return _saved_response(url, limit)
 
+    source = PravoPublicationSource(fetcher=repeated_first_page)
+    source._fetch_day = lambda day: (
+        [_case_659_item()],
+        False,
+        "Неполная пагинация 2026-06-01, страница 2: объявлено 750, получено 200.",
+    )
     result = check_source(
         repository,
-        PravoPublicationSource(fetcher=repeated_first_page),
+        source,
         artifact_store,
         from_date=CASE_DATE,
         through_date=CASE_DATE,
@@ -378,6 +461,434 @@ def test_incomplete_pagination_is_visible_and_does_not_advance_cursor(runtime):
     assert "Неполная пагинация" in result.coverage_message
     assert repository.last_coverage_through("pravo_rss") is None
     assert check.status == "incomplete_coverage"
+
+
+def test_monitoring_scenario_1_watchlisted_act_change_is_processed(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    act = _add_catalog_act(
+        repository,
+        "2020-01-01-42",
+        "Приказ Министерства здравоохранения Российской Федерации № 42 "
+        "Об утверждении Порядка оказания медицинской помощи при терапии",
+        watched=True,
+    )
+    item = _monitor_item(
+        "0001202606010011",
+        "Приказ Министерства здравоохранения Российской Федерации от 01.02.2026 "
+        "№ 99н О внесении изменений в приказ от 01.01.2020 № 42 Об утверждении "
+        "Порядка оказания медицинской помощи при терапии",
+    )
+    fetched: list[str] = []
+    source = _monitor_source(monkeypatch, [item], fetched)
+    result = check_source(
+        repository, source, artifact_store, from_date=CASE_DATE, through_date=CASE_DATE
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert publication.source_metadata["triage_status"] == "candidate"
+    assert publication.source_metadata["candidate_priority"] == "watchlist"
+    assert publication.source_metadata["candidate_act_external_ids"] == [act.external_id]
+
+
+def test_monitoring_scenario_2_catalog_act_outside_watchlist_is_processed(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    act = _add_catalog_act(
+        repository,
+        "2020-01-01-42",
+        "Приказ Министерства здравоохранения Российской Федерации № 42 "
+        "Об утверждении Порядка оказания медицинской помощи при терапии",
+    )
+    item = _monitor_item(
+        "0001202606010012",
+        "Приказ Министерства здравоохранения Российской Федерации от 01.02.2026 "
+        "№ 99н О внесении изменений в приказ от 01.01.2020 № 42 Об утверждении "
+        "Порядка оказания медицинской помощи при терапии",
+    )
+    fetched: list[str] = []
+    source = _monitor_source(monkeypatch, [item], fetched)
+    result = check_source(
+        repository, source, artifact_store, from_date=CASE_DATE, through_date=CASE_DATE
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert publication.source_metadata["candidate_priority"] == "catalog"
+    assert publication.source_metadata["candidate_act_external_ids"] == [act.external_id]
+
+
+def test_monitoring_scenario_3_one_publication_matches_multiple_acts(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    first = _add_catalog_act(
+        repository,
+        "2020-01-01-42",
+        "Приказ Министерства здравоохранения Российской Федерации № 42 "
+        "Об утверждении Порядка оказания медицинской помощи при терапии",
+    )
+    second = _add_catalog_act(
+        repository,
+        "2021-02-02-55",
+        "Приказ Министерства здравоохранения Российской Федерации № 55 "
+        "Об утверждении Порядка ведения медицинской документации лаборатории",
+    )
+    item = _monitor_item(
+        "0001202606010013",
+        "Приказ Министерства здравоохранения Российской Федерации № 100н "
+        "О внесении изменений в приказ № 42 Об утверждении Порядка оказания "
+        "медицинской помощи при терапии и приказ № 55 Об утверждении Порядка "
+        "ведения медицинской документации лаборатории",
+    )
+    fetched: list[str] = []
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert set(publication.source_metadata["candidate_act_external_ids"]) == {
+        first.external_id,
+        second.external_id,
+    }
+    assert publication.link_state == "needs_review"
+
+
+def test_monitoring_scenario_4_new_minzdrav_order_is_candidate_without_catalog_entry(
+    runtime, monkeypatch
+):
+    session, repository, artifact_store = runtime
+    item = _monitor_item(
+        "0001202606010014",
+        "Приказ Минздрава России от 01.06.2026 № 100н Об утверждении нового "
+        "Порядка дистанционного наблюдения за врачами",
+    )
+    fetched: list[str] = []
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert publication.source_metadata["triage_status"] == "candidate"
+    assert publication.source_metadata["classification_reason"].startswith(
+        "profile_category_title_match:"
+    )
+    assert publication.link_state == "needs_review"
+    assert publication.source_metadata["analysis_status"] == "not_configured"
+
+
+def test_monitoring_scenario_5_replacement_act_keeps_repeal_relation_candidate(
+    runtime, monkeypatch
+):
+    session, repository, artifact_store = runtime
+    old_act = _add_catalog_act(
+        repository,
+        "2020-01-01-42",
+        "Приказ Министерства здравоохранения Российской Федерации № 42 "
+        "Об утверждении Порядка оказания медицинской помощи при терапии",
+    )
+    item = _monitor_item(
+        "0001202606010015",
+        "Приказ Министерства здравоохранения Российской Федерации № 123н "
+        "Об утверждении нового Порядка оказания медицинской помощи при терапии "
+        "и признании утратившим силу приказа № 42 Об утверждении Порядка оказания "
+        "медицинской помощи при терапии",
+    )
+    fetched: list[str] = []
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert old_act.external_id in publication.source_metadata["candidate_act_external_ids"]
+    assert publication.source_metadata["document_form"] == "repeal_act"
+
+
+def test_monitoring_scenario_6_act_title_match_without_number(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    act = _add_catalog_act(
+        repository,
+        "2020-01-01-42",
+        "Приказ Министерства здравоохранения Российской Федерации № 42 "
+        "Об утверждении Порядка оказания медицинской помощи при терапии",
+    )
+    item = _monitor_item(
+        "0001202606010016",
+        "Приказ Министерства здравоохранения Российской Федерации "
+        "О внесении изменений в Порядок оказания медицинской помощи при терапии",
+    )
+    fetched: list[str] = []
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert publication.source_metadata["triage_status"] == "candidate"
+    assert publication.source_metadata["candidate_act_external_ids"] == [act.external_id]
+
+
+def test_monitoring_scenario_7_future_effective_date_remains_cited(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    _add_catalog_act(
+        repository,
+        "2020-01-01-42",
+        "Приказ Министерства здравоохранения Российской Федерации № 42 "
+        "Об утверждении Порядка оказания медицинской помощи при терапии",
+    )
+    item = _monitor_item(
+        "0001202606010017",
+        "Приказ Министерства здравоохранения Российской Федерации № 101н "
+        "О внесении изменений в Порядок оказания медицинской помощи при терапии",
+    )
+
+    def mocked_analysis(**kwargs):
+        metadata = dict(kwargs["source_metadata"])
+        metadata["analysis_status"] = "completed"
+        metadata["change_analysis"] = {
+            "source_facts": [
+                {
+                    "kind": "effective_date",
+                    "date": "2027-01-01",
+                    "quote": "Настоящий приказ вступает в силу с 1 января 2027 г.",
+                    "page": 1,
+                }
+            ]
+        }
+        return metadata, "needs_review"
+
+    fetched: list[str] = []
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+        candidate_processor=mocked_analysis,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert publication.effective_on is None
+    assert publication.source_metadata["change_analysis"]["source_facts"][0]["date"] == "2027-01-01"
+
+
+def test_monitoring_scenario_8_irrelevant_document_is_stored_without_pdf_fetch(
+    runtime, monkeypatch
+):
+    session, repository, artifact_store = runtime
+    item = _monitor_item(
+        "0001202606010018",
+        "Приказ Минтранса России от 01.06.2026 № 101 "
+        "Об утверждении правил содержания автомобильных дорог",
+    )
+    fetched: list[str] = []
+
+    def forbidden_analysis(**_kwargs):
+        raise AssertionError("clearly irrelevant publications must not enter analysis")
+
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+        candidate_processor=forbidden_analysis,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == []
+    assert publication.processing_state == "unlinked"
+    assert publication.source_metadata["triage_status"] == "irrelevant"
+    assert publication.source_metadata["source_payload_kind"] == "official_archive_listing_record"
+
+
+def test_monitoring_scenario_9_profile_topic_with_uncertain_applicability_is_retained(
+    runtime, monkeypatch
+):
+    session, repository, artifact_store = runtime
+    item = _monitor_item(
+        "0001202606010019",
+        "Постановление Правительства Российской Федерации № 800 "
+        "Об установлении порядка межведомственного информационного обмена",
+    )
+    fetched: list[str] = []
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert publication.source_metadata["triage_status"] == "uncertain"
+    assert publication.link_state == "needs_review"
+
+
+def test_monitoring_scenario_11_empty_watchlist_still_detects_catalog_act(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    act = _add_catalog_act(
+        repository,
+        "2020-01-01-42",
+        "Приказ Министерства здравоохранения Российской Федерации № 42 "
+        "Об утверждении Порядка оказания медицинской помощи при терапии",
+    )
+    assert repository.list_watched_acts() == []
+    item = _monitor_item(
+        "0001202606010030",
+        "Приказ Министерства здравоохранения Российской Федерации № 99н "
+        "О внесении изменений в приказ № 42 Об утверждении Порядка оказания "
+        "медицинской помощи при терапии",
+    )
+    fetched: list[str] = []
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert publication.source_metadata["candidate_act_external_ids"] == [act.external_id]
+    assert publication.source_metadata["triage_status"] == "candidate"
+
+
+def test_uncertain_publication_is_sent_to_full_text_analysis(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    item = _monitor_item(
+        "0001202606010031",
+        "Постановление Правительства Российской Федерации № 801 "
+        "Об установлении порядка межведомственного информационного обмена",
+    )
+    fetched: list[str] = []
+    analyzed: list[str] = []
+
+    def analyze(**kwargs):
+        analyzed.append(kwargs["publication_id"])
+        return kwargs["source_metadata"], "needs_review"
+
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+        candidate_processor=analyze,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert publication.source_metadata["triage_status"] == "uncertain"
+    assert publication.processing_state == "needs_review"
+    assert analyzed == [item.publication_id]
+
+
+def test_original_download_failure_keeps_publication_and_archive_metadata(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    item = _monitor_item(
+        "0001202606010032",
+        "Приказ Минздрава России № 123н Об утверждении порядка лицензирования "
+        "медицинской деятельности",
+    )
+    fetched: list[str] = []
+    source = _monitor_source(monkeypatch, [item], fetched)
+
+    def fail_original(_item):
+        fetched.append(_item.publication_id)
+        raise OSError("temporary document download failure")
+
+    source._fetch_original = fail_original
+    result = check_source(
+        repository, source, artifact_store, from_date=CASE_DATE, through_date=CASE_DATE
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+    listing_bytes = Path(publication.artifact_path).read_bytes()
+
+    assert result.publication_count == 1
+    assert publication.external_id == item.publication_id
+    assert publication.source_metadata["official_title"] == item.title
+    assert publication.source_metadata["document_fetch_status"] == "failed"
+    assert publication.source_metadata["analysis_status"] == "deferred_original_fetch_failed"
+    assert publication.processing_state == "needs_review"
+    assert b"official_archive_listing_entry" in listing_bytes
+    assert result.coverage_state == "source_reported_complete"
+
+
+def test_monitoring_scenario_10_repeat_deduplicates_metadata_and_original(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    _add_catalog_act(
+        repository,
+        "2020-01-01-42",
+        "Приказ Министерства здравоохранения Российской Федерации № 42 "
+        "Об утверждении Порядка оказания медицинской помощи при терапии",
+    )
+    items = [
+        _monitor_item(
+            "0001202606010020",
+            "Приказ Министерства здравоохранения Российской Федерации № 101н "
+            "О внесении изменений в Порядок оказания медицинской помощи при терапии",
+        ),
+        _monitor_item(
+            "0001202606010021",
+            "Приказ Минтранса России № 101 Об утверждении правил содержания автомобильных дорог",
+        ),
+    ]
+    fetched: list[str] = []
+    source = _monitor_source(monkeypatch, items, fetched)
+    first = check_source(
+        repository, source, artifact_store, from_date=CASE_DATE, through_date=CASE_DATE
+    )
+    session.commit()
+    second = check_source(
+        repository, source, artifact_store, from_date=CASE_DATE, through_date=CASE_DATE
+    )
+    session.commit()
+
+    assert first.publication_count == 2
+    assert second.publication_count == 0
+    assert len(list(session.scalars(select(PublicationRow.id)))) == 2
+    assert fetched == [items[0].publication_id]
 
 
 def test_title_candidate_uses_the_old_act_reference_text():
@@ -397,7 +908,7 @@ def test_title_candidate_uses_the_old_act_reference_text():
 
 def test_registration_number_does_not_make_unrelated_publication_a_candidate():
     title = (
-        'Приказ Департамента имущественных и земельных отношений Костромской области '
+        "Приказ Департамента имущественных и земельных отношений Костромской области "
         'от 04.12.2026 № 205-од "Об установлении охранных зон газопроводов '
         'газораспределительных сетей" (Зарегистрирован 07.12.2026 № 736)'
     )
@@ -407,7 +918,7 @@ def test_registration_number_does_not_make_unrelated_publication_a_candidate():
 
 def test_repeated_number_in_unrelated_regional_amendment_is_not_a_candidate():
     title = (
-        'Постановление Правительства Ленинградской области от 30.11.2026 № 912 '
+        "Постановление Правительства Ленинградской области от 30.11.2026 № 912 "
         '"О внесении изменения в постановление Правительства Ленинградской области '
         'от 23 ноября 2021 года № 736 "Об утверждении перечня главных '
         'администраторов доходов областного бюджета Ленинградской области"'

@@ -60,6 +60,27 @@ def get_prepared_docx(
     )
 
 
+@router.get("/{proposal_id}/outputs/{output_index}/docx", summary="Скачать отдельный DOCX")
+def get_additional_output_docx(
+    proposal_id: UUID,
+    output_index: int,
+    session: SessionDep,
+    principal: CurrentPrincipalDep,
+):
+    proposal = _organization_proposal(session, proposal_id, principal.organization_id)
+    outputs = proposal.additional_outputs or [] if proposal else []
+    if output_index < 0 or output_index >= len(outputs):
+        raise LookupError("Дополнительный DOCX не найден")
+    output = outputs[output_index]
+    if not output.get("docx_path") or not output.get("docx_sha256"):
+        raise LookupError("Дополнительный DOCX не найден")
+    return docx_response(
+        output["docx_path"],
+        output["docx_sha256"],
+        "ClinicOS-additional-document.docx",
+    )
+
+
 @router.post("/{proposal_id}/{action}", summary="Принять или отклонить предложение")
 def decide_proposal(
     proposal_id: UUID,
@@ -76,6 +97,7 @@ def decide_proposal(
         proposal_id,
         accept=action == "accept",
         decision_note=payload.decision_note,
+        decided_by_user_id=principal.user_id,
     )
     session.commit()
     proposal = _organization_proposal(session, proposal_id, principal.organization_id)

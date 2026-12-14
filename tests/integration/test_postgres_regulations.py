@@ -42,7 +42,28 @@ def test_postgresql_migration_constraints_and_concurrent_check_lock():
         config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
         command.upgrade(config, "head")
         command.downgrade(config, "base")
+        command.upgrade(config, "0008_resumable_source_checks")
+        _insert_pre_catalog_fixture_rows(engine)
+        command.upgrade(config, "0012_document_regulatory_links")
+        _insert_pre_analysis_link(engine)
         command.upgrade(config, "head")
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql(
+                "SELECT content FROM clinic_document_versions WHERE id = "
+                "'10000000-0000-0000-0000-000000000003'"
+            ).scalar_one() == "Legacy version content"
+            assert connection.exec_driver_sql(
+                "SELECT external_id FROM regulation_publications WHERE id = "
+                "'10000000-0000-0000-0000-000000000004'"
+            ).scalar_one() == "legacy-publication"
+            assert connection.exec_driver_sql(
+                "SELECT title FROM clinic_documents WHERE id = "
+                "'10000000-0000-0000-0000-000000000002'"
+            ).scalar_one() == "Legacy clinic document"
+            assert connection.exec_driver_sql(
+                "SELECT document_excerpt FROM clinic_document_regulatory_links "
+                "WHERE id = '10000000-0000-0000-0000-000000000005'"
+            ).scalar_one() == "Legacy linked excerpt"
         names = {
             item["name"]
             for item in inspect(engine).get_unique_constraints("regulation_publications")
@@ -98,6 +119,57 @@ def _publication(external_id: str, *, dedup_key: str | None = None) -> Publicati
         processing_state="needs_review",
         source_metadata={},
     )
+
+
+def _insert_pre_catalog_fixture_rows(engine) -> None:
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO legal_acts (id, external_id, title) VALUES "
+            "('10000000-0000-0000-0000-000000000001', 'legacy-act', 'Legacy act')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO clinic_documents "
+            "(id, external_key, title, topic_tags, regulatory_act_external_ids, "
+            "created_at, organization_id, archived_at) VALUES "
+            "('10000000-0000-0000-0000-000000000002', 'legacy-document', "
+            "'Legacy clinic document', '[]'::json, '[\"legacy-act\"]'::json, "
+            "CURRENT_TIMESTAMP, '00000000-0000-0000-0000-000000000001', NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO clinic_document_versions "
+            "(id, document_id, version_number, content, content_sha256, created_at, "
+            "change_reason, docx_path, docx_sha256) VALUES "
+            "('10000000-0000-0000-0000-000000000003', "
+            "'10000000-0000-0000-0000-000000000002', 1, 'Legacy version content', "
+            "'a', CURRENT_TIMESTAMP, NULL, NULL, NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO regulation_publications "
+            "(id, source_name, external_id, dedup_key, kind, link_state, affected_act_id, "
+            "source_url, published_on, effective_on, artifact_sha256, artifact_path, "
+            "detected_at, processing_state, source_metadata) VALUES "
+            "('10000000-0000-0000-0000-000000000004', 'legacy-source', "
+            "'legacy-publication', 'legacy-key', 'regulation', 'linked', "
+            "'10000000-0000-0000-0000-000000000001', 'https://example.test/legacy', "
+            "NULL, NULL, 'b', '/tmp/legacy', CURRENT_TIMESTAMP, 'completed', '{}'::json)"
+        )
+
+
+def _insert_pre_analysis_link(engine) -> None:
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO clinic_document_regulatory_links "
+            "(id, organization_id, document_id, document_version_id, act_id, "
+            "legal_act_version_id, status, method, reference_text, article_refs, "
+            "document_excerpt, legal_basis, explanation, uncertainty, dedupe_key, created_at) "
+            "VALUES ('10000000-0000-0000-0000-000000000005', "
+            "'00000000-0000-0000-0000-000000000001', "
+            "'10000000-0000-0000-0000-000000000002', "
+            "'10000000-0000-0000-0000-000000000003', "
+            "'10000000-0000-0000-0000-000000000001', NULL, 'needs_review', "
+            "'explicit', 'Legacy reference', '[]'::json, 'Legacy linked excerpt', "
+            "NULL, 'Migration preservation fixture', NULL, 'c', CURRENT_TIMESTAMP)"
+        )
 
 
 def _running_check() -> SourceCheckRow:

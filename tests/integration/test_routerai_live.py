@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 
 from config import get_settings
 from regulations import clinic_workflow
-from regulations.clinic_workflow import seed_demo_data
+from regulations.clinic_workflow import prepare_proposals_after_source_analysis, seed_demo_data
 from regulations.infrastructure import document_processing
 from regulations.infrastructure.document_processing import (
     analyze_with_llm,
@@ -33,6 +33,39 @@ ACT_TITLE = (
     "Постановление Правительства Российской Федерации от 11.05.2023 № 736 "
     "Об утверждении Правил предоставления медицинскими организациями платных медицинских услуг"
 )
+
+
+def _fixture_impact(_system, payload):
+    document = payload["document"]
+    facts = payload["verified_source_facts"]
+    stale_reference = "№ 736" in document["text"]
+    if not stale_reference:
+        return {
+            "impact_status": "needs_review",
+            "affected_act_external_id": payload["changed_act_external_id"],
+            "publication_external_id": payload["publication"]["id"],
+            "document_version_id": document["version_id"],
+            "change_basis_type": "none",
+            "changed_provision": "",
+            "source_fact_indexes": [],
+            "document_excerpt": "",
+            "explanation": "Общая ссылка не доказывает влияния.",
+            "uncertainty_reason": "Нужна проверка человеком.",
+        }
+    fact = next(item for item in facts if item.get("kind") == "repealed_provision")
+    excerpt = next(part for part in document["text"].split("\n\n") if "№ 736" in part)
+    return {
+        "impact_status": "affected",
+        "affected_act_external_id": payload["changed_act_external_id"],
+        "publication_external_id": payload["publication"]["id"],
+        "document_version_id": document["version_id"],
+        "change_basis_type": "explicit_repealed_reference",
+        "changed_provision": fact["quote"],
+        "source_fact_indexes": [fact["index"]],
+        "document_excerpt": excerpt,
+        "explanation": "Тестовая цитата отменяет прямо указанные Правила.",
+        "uncertainty_reason": "",
+    }
 
 
 @pytest.mark.skipif(
@@ -124,13 +157,19 @@ def test_one_live_routerai_document_proposal_replays_saved_analysis(runtime, mon
         processing_state="needs_review",
         source_metadata={
             "official_title": replay["publication"]["title"],
+            "analysis_status": "completed",
             "change_analysis": analysis,
         },
     )
     session.add(publication)
     session.flush()
 
-    proposals = clinic_workflow.create_document_proposals(session, publication, artifact_store)
+    proposals = prepare_proposals_after_source_analysis(
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=_fixture_impact,
+    )
     impacts = publication.source_metadata["document_impacts"]
     result = {
         "provider": "RouterAI",
@@ -179,7 +218,7 @@ def test_final_live_routerai_full_659_pipeline(runtime, monkeypatch):
         content = choice.get("message", {}).get("content", "")
         try:
             parsed_content = json.loads(content)
-        except (TypeError, json.JSONDecodeError):
+        except TypeError, json.JSONDecodeError:
             parsed_content = None
         provider_responses.append(
             {
@@ -242,13 +281,19 @@ def test_final_live_routerai_full_659_pipeline(runtime, monkeypatch):
         processing_state="needs_review",
         source_metadata={
             "official_title": "Постановление Правительства РФ от 30.05.2026 № 659",
+            "analysis_status": "completed",
             "change_analysis": analysis,
         },
     )
     session.add(publication)
     session.flush()
 
-    proposals = clinic_workflow.create_document_proposals(session, publication, artifact_store)
+    proposals = prepare_proposals_after_source_analysis(
+        session,
+        publication,
+        artifact_store,
+        impact_analyzer=_fixture_impact,
+    )
     assert len(provider_responses) == 2
     impacts = publication.source_metadata.get("document_impacts", [])
     proposal_summaries = []
@@ -306,16 +351,33 @@ def test_final_live_routerai_full_659_pipeline(runtime, monkeypatch):
     }
     report_path = report_dir / "routerai-final-659-2026-12-05.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({key: report[key] for key in (
-        "provider", "configured_model", "live_call_count", "extraction",
-        "analysis", "synthetic_clinic_document", "proposal_count", "proposals",
-        "historical_comparison_complete",
-    )}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                key: report[key]
+                for key in (
+                    "provider",
+                    "configured_model",
+                    "live_call_count",
+                    "extraction",
+                    "analysis",
+                    "synthetic_clinic_document",
+                    "proposal_count",
+                    "proposals",
+                    "historical_comparison_complete",
+                )
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
     assert analysis["affected_act_external_id"] == ACT_ID
     assert len(impacts) == 1
     assert impacts[0]["change_status"] in {
-        "requires_change", "potentially_affected", "not_affected"
+        "requires_change",
+        "potentially_affected",
+        "not_affected",
     }
     assert all(proposal.status == "pending" for proposal in proposals)
     assert sha256(Path(version.docx_path).read_bytes()).hexdigest() == original_docx_hash

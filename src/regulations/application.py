@@ -34,6 +34,7 @@ def check_source(
     count = 0
     try:
         watched = repository.list_watched_acts()
+        catalog_acts = repository.list_catalog_acts()
         by_external_id: dict[str, list] = {}
         for act in watched:
             by_external_id.setdefault(act.external_id, []).append(act)
@@ -44,6 +45,7 @@ def check_source(
             from_date=from_date,
             through_date=through_date,
             watchlist=watched,
+            catalog_acts=catalog_acts,
             known_external_ids=known_external_ids,
         )
         for item in batch.publications:
@@ -61,7 +63,11 @@ def check_source(
                 link_state = LinkState.LINKED
                 affected_act_id = next(iter(matches))
                 processing_state = "stored"
-            elif len(matches) > 1 or item.source_metadata.get("candidate_act_external_ids"):
+            elif (
+                len(matches) > 1
+                or item.source_metadata.get("candidate_act_external_ids")
+                or item.source_metadata.get("triage_status") in {"candidate", "uncertain"}
+            ):
                 link_state = LinkState.NEEDS_REVIEW
                 affected_act_id = None
                 processing_state = "needs_review"
@@ -70,13 +76,23 @@ def check_source(
                 affected_act_id = None
                 processing_state = "unlinked"
             source_metadata = dict(item.source_metadata)
-            candidate_ids = set(source_metadata.get("candidate_act_external_ids", []))
-            if candidate_ids and candidate_processor:
+            needs_full_text_analysis = source_metadata.get("triage_status") in {
+                "candidate",
+                "uncertain",
+            }
+            if needs_full_text_analysis and not source_metadata.get("document_fetched", True):
+                source_metadata["analysis_status"] = "deferred_original_fetch_failed"
+                source_metadata["processing_error"] = source_metadata.get(
+                    "document_fetch_error"
+                )
+                processing_state = "needs_review"
+                link_state = LinkState.NEEDS_REVIEW
+            elif needs_full_text_analysis and candidate_processor:
                 try:
                     source_metadata, processing_state = candidate_processor(
                         path=artifact_path,
                         source_metadata=source_metadata,
-                        watched_acts=watched,
+                        watched_acts=catalog_acts,
                         publication_id=item.external_id or "",
                         publication_url=item.source_url or "",
                     )
@@ -89,7 +105,7 @@ def check_source(
                         "message": str(exc)[:1500],
                     }
                     processing_state = "extraction_failed"
-            elif candidate_ids:
+            elif needs_full_text_analysis:
                 source_metadata["analysis_status"] = "not_configured"
             publication_id = repository.add_publication(
                 {

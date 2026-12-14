@@ -66,9 +66,7 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
     source_hash = hashlib.sha256(source_bytes).hexdigest()
     analysis_fixture = json.loads(ANALYSIS_FIXTURE.read_text(encoding="utf-8"))
     page_1 = "\n".join(
-        evidence["quote"]
-        for evidence in analysis_fixture["source_quotes"]
-        if evidence["page"] == 1
+        evidence["quote"] for evidence in analysis_fixture["source_quotes"] if evidence["page"] == 1
     )
     page_18 = (
         "Изменения к постановлению Правительства Российской Федерации "
@@ -119,8 +117,9 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
         for fact in analysis["source_facts"]
         if fact["kind"] == "effective_date" and fact.get("date") == "2026-09-01"
     )
-    assert "Правила предоставления медицинскими организациями платных медицинских услуг" in (
-        repealed_fact["quote"]
+    assert (
+        "Правила предоставления медицинскими организациями платных медицинских услуг"
+        in (repealed_fact["quote"])
     )
     assert "признать утратившими силу" in repealed_fact["quote"]
     assert "постановлением № 659" in approval_fact["fact"].lower()
@@ -283,8 +282,47 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
         assert linked_later.json()["regulatory_act_external_ids"] == [ACT_ID]
 
         proposal_payloads = []
+        impact_payloads = []
 
         def deterministic_proposal(system_prompt, payload):
+            if "required_result" in payload:
+                impact_payloads.append(payload)
+                document = payload["document"]
+                if "№ 736" not in document["text"]:
+                    return {
+                        "impact_status": "needs_review",
+                        "affected_act_external_id": payload["changed_act_external_id"],
+                        "publication_external_id": payload["publication"]["id"],
+                        "document_version_id": document["version_id"],
+                        "change_basis_type": "none",
+                        "changed_provision": "",
+                        "source_fact_indexes": [],
+                        "document_excerpt": "",
+                        "explanation": "Прямая связь влияния не подтверждена.",
+                        "uncertainty_reason": "Требуется проверка человеком.",
+                    }
+                fact = next(
+                    item
+                    for item in payload["verified_source_facts"]
+                    if item.get("kind") == "repealed_provision"
+                )
+                before = next(
+                    paragraph
+                    for paragraph in document["text"].split("\n\n")
+                    if "№ 736" in paragraph
+                )
+                return {
+                    "impact_status": "affected",
+                    "affected_act_external_id": payload["changed_act_external_id"],
+                    "publication_external_id": payload["publication"]["id"],
+                    "document_version_id": document["version_id"],
+                    "change_basis_type": "explicit_repealed_reference",
+                    "changed_provision": fact["quote"],
+                    "source_fact_indexes": [fact["index"]],
+                    "document_excerpt": before,
+                    "explanation": "Изменение отменяет прямо указанное в документе правило.",
+                    "uncertainty_reason": "",
+                }
             proposal_payloads.append(payload)
             content = payload["document_text"]
             if "№ 736" not in content:
@@ -307,10 +345,7 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
                 index
                 for index, fact in enumerate(payload["source_facts"])
                 if fact.get("kind") in {"repealed_provision", "approved_regulation"}
-                or (
-                    fact.get("kind") == "effective_date"
-                    and fact.get("date") == "2026-09-01"
-                )
+                or (fact.get("kind") == "effective_date" and fact.get("date") == "2026-09-01")
             ]
             return {
                 "change_status": "requires_change",
@@ -329,7 +364,7 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
                     "постановление вступает в силу 1 сентября 2026 г.; проверьте применимость "
                     "и редакцию перед утверждением."
                 ),
-                "source_quote_indexes": [0, 1, 2],
+                "source_quote_indexes": [0],
                 "source_fact_indexes": fact_indexes,
             }
 
@@ -338,12 +373,13 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
         assert preparation.status_code == 201, preparation.text
         proposals = preparation.json()
         assert len(proposals) == 2
-        assert len(proposal_payloads) == 3
+        assert len(impact_payloads) == 3
+        assert len(proposal_payloads) == 2
 
         negative = next(
-            payload for payload in proposal_payloads if "№ 736" not in payload["document_text"]
+            payload for payload in impact_payloads if "№ 736" not in payload["document"]["text"]
         )
-        assert negative["historical_comparison"]["complete"] is False
+        assert negative["verified_source_facts"]
         publication_detail = client.get(f"/api/publications/{publication_id}").json()
         negative_impact = next(
             item
@@ -384,9 +420,7 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
         if export_directory:
             output_path = Path(export_directory)
             output_path.mkdir(parents=True, exist_ok=True)
-            (output_path / "clinic-policy-direct-736-candidate.docx").write_bytes(
-                accepted_docx
-            )
+            (output_path / "clinic-policy-direct-736-candidate.docx").write_bytes(accepted_docx)
         assert accepted_docx != originals["positive-accept"]
         accepted_original_text = extract_docx_text(originals["positive-accept"])
         accepted_prepared_text = extract_docx_text(accepted_docx)
@@ -403,6 +437,7 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
         )
         assert accepted.status_code == 200
         assert accepted.json()["status"] == "accepted"
+        assert accepted.json()["decided_by_user_id"] == str(user_id)
         accepted_document = client.get(f"/api/documents/{ids['positive-accept']}").json()
         assert accepted_document["current_version"] == 2
         version_1, version_2 = sorted(
@@ -419,15 +454,16 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
                 downloaded_v2.content
             )
         assert extract_docx_text(downloaded_v2.content) == version_2["content"]
-        assert accepted_document["versions"][0]["content_sha256"] == hashlib.sha256(
-            accepted_document["versions"][0]["content"].encode("utf-8")
-        ).hexdigest()
+        assert (
+            accepted_document["versions"][0]["content_sha256"]
+            == hashlib.sha256(
+                accepted_document["versions"][0]["content"].encode("utf-8")
+            ).hexdigest()
+        )
 
         duplicate_accept = client.post(f"/api/proposals/{accepted_id}/accept", json_payload={})
         assert duplicate_accept.status_code == 409
-        assert client.get(f"/api/documents/{ids['positive-accept']}").json()[
-            "current_version"
-        ] == 2
+        assert client.get(f"/api/documents/{ids['positive-accept']}").json()["current_version"] == 2
 
         rejected_id = rejected_proposal["id"]
         rejected = client.post(
@@ -439,9 +475,10 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
         rejected_document = client.get(f"/api/documents/{ids['positive-reject']}").json()
         assert rejected_document["current_version"] == 1
         assert len(rejected_document["versions"]) == 1
-        assert client.get(rejected_document["versions"][0]["docx_url"]).content == originals[
-            "positive-reject"
-        ]
+        assert (
+            client.get(rejected_document["versions"][0]["docx_url"]).content
+            == originals["positive-reject"]
+        )
         duplicate_reject = client.post(f"/api/proposals/{rejected_id}/reject", json_payload={})
         assert duplicate_reject.status_code == 409
 
@@ -600,8 +637,7 @@ def _multipart_body(fields: dict, files: dict) -> tuple[bytes, str]:
             [
                 f"--{boundary}\r\n".encode(),
                 (
-                    f'Content-Disposition: form-data; name="{name}"; '
-                    f'filename="{filename}"\r\n'
+                    f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
                 ).encode(),
                 f"Content-Type: {content_type}\r\n\r\n".encode(),
                 content,

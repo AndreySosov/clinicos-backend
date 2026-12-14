@@ -16,6 +16,7 @@ class Settings:
     llm_api_key: str = field(repr=False)
     llm_base_url: str
     llm_model: str = field(repr=False)
+    demo_password: str = field(repr=False)
     pdftotext: str | None
     pdftoppm: str | None
     tesseract: str | None
@@ -36,6 +37,7 @@ class Settings:
                 _optional_value(env, "LLM_BASE_URL") or "https://api.openai.com/v1"
             ).rstrip("/"),
             llm_model=_optional_value(env, "LLM_MODEL") or "",
+            demo_password=_optional_value(env, "CLINICOS_DEMO_PASSWORD") or "",
             pdftotext=_optional_value(env, "CLINICOS_PDFTOTEXT"),
             pdftoppm=_optional_value(env, "CLINICOS_PDFTOPPM"),
             tesseract=_optional_value(env, "CLINICOS_TESSERACT"),

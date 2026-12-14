@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import traceback
+from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,6 +38,58 @@ def test_extract_pdf_uses_existing_text_layer_before_ocr(monkeypatch, tmp_path):
     assert result.method == "pdftotext"
     assert result.text == "This PDF has a readable selectable text layer."
     assert calls == ["pdftotext"]
+
+
+def test_extract_pdfium_text_layer_before_ocr_when_poppler_is_missing(monkeypatch, tmp_path):
+    pdf = tmp_path / "document.pdf"
+    pdf.write_bytes(b"%PDF-test")
+
+    class TextPage:
+        def __init__(self, value):
+            self.value = value
+
+        def get_text_bounded(self):
+            return self.value
+
+        def close(self):
+            pass
+
+    class Page:
+        def __init__(self, value):
+            self.value = value
+
+        def get_textpage(self):
+            return TextPage(self.value)
+
+        def close(self):
+            pass
+
+    class Document:
+        def __init__(self, _path):
+            self.pages = [Page("Selectable PDFium text layer."), Page("")]
+
+        def __len__(self):
+            return len(self.pages)
+
+        def __getitem__(self, index):
+            return self.pages[index]
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "pypdfium2", SimpleNamespace(PdfDocument=Document))
+    monkeypatch.setattr(processing.shutil, "which", lambda _command: None)
+    monkeypatch.setattr(
+        processing,
+        "_ocr_pdf",
+        lambda _path: pytest.fail("OCR must not run when PDFium finds a text layer"),
+    )
+
+    result = processing.extract_pdf_text(pdf)
+
+    assert result.status == "text_layer"
+    assert result.method == "pdfium"
+    assert result.pages == ("Selectable PDFium text layer.", "")
 
 
 def test_scanned_pdf_reports_missing_ocr_instead_of_empty_document(monkeypatch, tmp_path):
@@ -97,10 +152,14 @@ def test_llm_quote_must_be_present_on_the_reported_source_page():
         processing._validate_analysis(
             {
                 "affected_act_external_id": "act-1",
+                "affected_act_title": "Акт № 736",
+                "classification": "change_detected",
                 "change_nature": "amendment",
                 "summary": "Изменение.",
                 "change_basis": "Положение нормативного акта.",
                 "source_quotes": [{"quote": "придуманная цитата", "page": 1}],
+                "source_facts": [],
+                "status": "needs_review",
             },
             [{"external_id": "act-1", "title": "Акт № 736"}],
             "исходный текст",
@@ -111,14 +170,18 @@ def test_llm_quote_must_be_present_on_the_reported_source_page():
 def test_llm_accepts_unresolved_relation_as_needs_review(monkeypatch):
     requests = []
 
-    def fake_json(system_prompt, payload):
+    def fake_json(system_prompt, payload, *, response_schema=None):
         requests.append(payload)
         return {
             "affected_act_external_id": "",
+            "affected_act_title": "",
+            "classification": "insufficient_information",
             "change_nature": "unclear",
             "summary": "По предоставленному фрагменту связь не установлена.",
             "change_basis": "",
             "source_quotes": [],
+            "source_facts": [],
+            "status": "needs_review",
         }
 
     monkeypatch.setattr(processing, "openai_compatible_json", fake_json)
@@ -141,40 +204,239 @@ def test_llm_accepts_unresolved_relation_as_needs_review(monkeypatch):
     assert any("Полный текст изменяемого" in item for item in prompt["known_limitations"])
 
 
-def test_saved_routerai_analysis_retains_cited_facts_and_effective_dates(monkeypatch):
+def test_saved_legacy_routerai_payload_is_not_mistaken_for_current_schema(monkeypatch):
     fixture = json.loads(LIVE_659_FIXTURE.read_text(encoding="utf-8"))
     requests = []
 
-    def replay_saved_response(system_prompt, payload):
+    def replay_saved_response(system_prompt, payload, *, response_schema=None):
         requests.append(payload)
         return fixture["analysis_response"]
 
     monkeypatch.setattr(processing, "openai_compatible_json", replay_saved_response)
-    analysis = processing.analyze_with_llm(
-        publication_title=fixture["publication"]["title"],
-        publication_url=fixture["publication"]["url"],
-        publication_id=fixture["publication"]["id"],
-        candidate_acts=fixture["candidate_acts"],
-        text=fixture["ocr_text"],
-        mentions=fixture["detected_number_mentions"],
-        known_limitations=fixture["known_limitations"],
+    with pytest.raises(RuntimeError, match="classification.*Field required"):
+        processing.analyze_with_llm(
+            publication_title=fixture["publication"]["title"],
+            publication_url=fixture["publication"]["url"],
+            publication_id=fixture["publication"]["id"],
+            candidate_acts=fixture["candidate_acts"],
+            text=fixture["ocr_text"],
+            mentions=fixture["detected_number_mentions"],
+            known_limitations=fixture["known_limitations"],
+        )
+    assert requests[0]["response_contract"]["version"] == (
+        processing.PUBLICATION_ANALYSIS_SCHEMA_VERSION
     )
+    assert requests[0]["response_contract"]["required_fields"] == (
+        processing.PUBLICATION_ANALYSIS_JSON_SCHEMA["required"]
+    )
+    facts = processing._extract_effective_date_facts(
+        fixture["ocr_text"], fixture["publication"]["url"]
+    )
+    assert facts
 
-    dates = {
-        fact["event"]: fact["date"]
-        for fact in analysis["source_facts"]
-        if fact.get("kind") == "effective_date"
+
+def test_publication_analysis_accepts_three_explicit_outcomes():
+    base = {
+        "affected_act_external_id": "",
+        "affected_act_title": "",
+        "classification": "not_relevant",
+        "change_nature": "unclear",
+        "summary": "Публикация касается темы вне рассматриваемой области.",
+        "change_basis": "",
+        "source_quotes": [],
+        "source_facts": [],
+        "status": "needs_review",
     }
-    assert dates == {"entry_into_force": "2026-09-01", "valid_until": "2031-09-01"}
-    assert any(fact["kind"] == "approved_regulation" for fact in analysis["source_facts"])
-    assert sum(fact["kind"] == "repealed_provision" for fact in analysis["source_facts"]) == 2
-    assert analysis["historical_comparison"]["complete"] is False
-    assert all(
-        fact["publication_url"] == fixture["publication"]["url"]
-        for fact in analysis["source_facts"]
+    assert processing._validate_analysis(
+        base, [], "Общий нерелевантный текст.", "https://example.test/publication"
+    )["classification"] == "not_relevant"
+    unclear = {
+        **base,
+        "classification": "insufficient_information",
+        "summary": "Метаданных публикации недостаточно для оценки.",
+    }
+    assert processing._validate_analysis(
+        unclear, [], "Текст.", "https://example.test/publication"
+    )["classification"] == "insufficient_information"
+
+
+@pytest.mark.parametrize("summary", [None, "", 4])
+def test_publication_analysis_requires_nonempty_string_summary(summary):
+    response = {
+        "classification": "insufficient_information",
+        "affected_act_external_id": "",
+        "affected_act_title": "",
+        "change_nature": "unclear",
+        "summary": summary,
+        "change_basis": "",
+        "source_quotes": [],
+        "source_facts": [],
+        "status": "needs_review",
+    }
+    with pytest.raises(RuntimeError, match="schema validation failed"):
+        processing._validate_analysis(response, [], "Текст", "https://example.test/publication")
+
+
+def test_publication_analysis_rejects_missing_summary():
+    response = {
+        "classification": "not_relevant",
+        "affected_act_external_id": "",
+        "affected_act_title": "",
+        "change_nature": "unclear",
+        "change_basis": "",
+        "source_quotes": [],
+        "source_facts": [],
+        "status": "needs_review",
+    }
+    with pytest.raises(RuntimeError, match="summary.*Field required"):
+        processing._validate_analysis(response, [], "Текст", "https://example.test/publication")
+
+
+def test_publication_analysis_rejects_whitespace_only_summary():
+    response = {
+        "classification": "insufficient_information",
+        "affected_act_external_id": "",
+        "affected_act_title": "",
+        "change_nature": "unclear",
+        "summary": "   ",
+        "change_basis": "",
+        "source_quotes": [],
+        "source_facts": [],
+        "status": "needs_review",
+    }
+    with pytest.raises(RuntimeError, match="empty change summary"):
+        processing._validate_analysis(response, [], "Текст", "https://example.test/publication")
+
+
+@pytest.mark.parametrize(
+    ("content", "finish_reason", "expected"),
+    [
+        (
+            json.dumps(
+                {
+                    "classification": "not_relevant",
+                    "affected_act_external_id": "",
+                    "affected_act_title": "",
+                    "change_nature": "unclear",
+                    "summary": "Публикация не относится к сфере медицинских организаций.",
+                    "change_basis": "",
+                    "source_quotes": [],
+                    "source_facts": [],
+                    "status": "needs_review",
+                }
+            ),
+            "stop",
+            "not_relevant",
+        ),
+        (
+            json.dumps(
+                {
+                    "classification": "insufficient_information",
+                    "affected_act_external_id": "",
+                    "affected_act_title": "",
+                    "change_nature": "unclear",
+                    "summary": "По заголовку публикации нельзя установить её предмет.",
+                    "change_basis": "",
+                    "source_quotes": [],
+                    "source_facts": [],
+                    "status": "needs_review",
+                }
+            ),
+            "stop",
+            "insufficient_information",
+        ),
+        (
+            json.dumps(
+                {
+                    "classification": "not_relevant",
+                    "affected_act_external_id": "",
+                    "affected_act_title": "",
+                    "change_nature": "unclear",
+                    "change_basis": "",
+                    "source_quotes": [],
+                    "source_facts": [],
+                    "status": "needs_review",
+                }
+            ),
+            "stop",
+            "schema validation failed",
+        ),
+        (
+            json.dumps(
+                {
+                    "classification": "not_relevant",
+                    "affected_act_external_id": "",
+                    "affected_act_title": "",
+                    "change_nature": "unclear",
+                    "summary": "",
+                    "change_basis": "",
+                    "source_quotes": [],
+                    "source_facts": [],
+                    "status": "needs_review",
+                }
+            ),
+            "stop",
+            "schema validation failed",
+        ),
+        (
+            json.dumps(
+                {
+                    "classification": "not_relevant",
+                    "affected_act_external_id": "",
+                    "affected_act_title": "",
+                    "change_nature": "unclear",
+                    "summary": 7,
+                    "change_basis": "",
+                    "source_quotes": [],
+                    "source_facts": [],
+                    "status": "needs_review",
+                }
+            ),
+            "stop",
+            "schema validation failed",
+        ),
+        ("{invalid json", "stop", "invalid JSON"),
+        ("{}", "length", "truncated"),
+    ],
+)
+def test_mocked_http_publication_response_contract(content, finish_reason, expected, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "compatible-test-model")
+    monkeypatch.setenv("LLM_BASE_URL", "https://compatible.example/v1")
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            provider_payload = {
+                "id": "qa-response",
+                "choices": [
+                    {"finish_reason": finish_reason, "message": {"content": content}}
+                ],
+            }
+            return json.dumps(provider_payload).encode()
+
+    monkeypatch.setattr(
+        processing.urllib.request, "urlopen", lambda *args, **kwargs: Response()
     )
-    assert requests[0]["required_json_shape"]["source_facts"]
-    assert "source_facts" in str(requests[0]["required_json_shape"])
+    def call():
+        return processing.analyze_with_llm(
+            publication_title="Контрольная публикация",
+            publication_url="https://example.test/publication",
+            publication_id="publication-1",
+            candidate_acts=[],
+            text="Текст публикации.",
+            mentions=[],
+        )
+    if expected in {"not_relevant", "insufficient_information"}:
+        assert call()["classification"] == expected
+    else:
+        with pytest.raises(RuntimeError, match=expected):
+            call()
 
 
 def test_analysis_context_stays_within_character_limit_and_marks_omissions():
@@ -187,11 +449,15 @@ def test_llm_rejects_non_candidate_act_as_ambiguous_basis():
     with pytest.raises(RuntimeError, match="outside the supplied candidate list"):
         processing._validate_analysis(
             {
+                "classification": "change_detected",
                 "affected_act_external_id": "act-unknown",
+                "affected_act_title": "Неизвестный акт",
                 "change_nature": "amendment",
                 "summary": "Предполагаемое изменение.",
                 "change_basis": "Положение документа.",
                 "source_quotes": [{"quote": "Положение изменено", "page": 1}],
+                "source_facts": [],
+                "status": "needs_review",
             },
             [
                 {"external_id": "act-1", "title": "Акт № 1"},
@@ -219,7 +485,7 @@ def test_openai_compatible_rejects_invalid_or_empty_model_content(monkeypatch, c
             return json.dumps(body).encode()
 
     monkeypatch.setattr(processing.urllib.request, "urlopen", lambda *args, **kwargs: Response())
-    with pytest.raises(RuntimeError, match="invalid JSON"):
+    with pytest.raises(RuntimeError, match="invalid JSON|empty response"):
         processing.openai_compatible_json("system", {"text": "test"})
 
 
@@ -252,9 +518,57 @@ def test_ocr_number_symbol_variants_still_surface_candidate_act_mentions():
     assert result[0]["relation_state"] == "needs_review"
 
 
-def test_candidate_processing_preserves_ocr_and_llm_failures(tmp_path):
-    pdf = tmp_path / "scan.pdf"
-    pdf.write_bytes(b"%PDF-test")
+def test_act_mention_roles_exclude_bibliography_and_non_amendment_reference():
+    catalog = [
+        {
+            "external_id": "law-52",
+            "title": "Федеральный закон от 30.03.1999 № 52-ФЗ",
+            "number": "52-ФЗ",
+            "act_type": "Федеральный закон",
+            "adopted_on": "1999-03-30",
+            "issuing_authority": "Российская Федерация",
+        },
+        {
+            "external_id": "law-149",
+            "title": "Федеральный закон от 27.07.2006 № 149-ФЗ",
+            "number": "149-ФЗ",
+            "act_type": "Федеральный закон",
+            "adopted_on": "2006-07-27",
+            "issuing_authority": "Российская Федерация",
+        },
+        {
+            "external_id": "law-152",
+            "title": "Федеральный закон от 27.07.2006 № 152-ФЗ",
+            "number": "152-ФЗ",
+            "act_type": "Федеральный закон",
+            "adopted_on": "2006-07-27",
+            "issuing_authority": "Российская Федерация",
+        },
+    ]
+    text = (
+        "Собрание законодательства Российской Федерации, 2004, № 52, ст. 5275. "
+        "В соответствии с Федеральным законом от 27 июля 2006 года № 149-ФЗ. "
+        "Статья 5. О внесении изменения в Федеральный закон от 27 июля 2006 года "
+        "№ 152-ФЗ: часть 1 статьи 9 дополнить новым предложением."
+    )
+    mentions = processing.find_act_mentions(
+        text,
+        catalog,
+        publication_title="Федеральный закон от 24 июня 2025 года № 152-ФЗ",
+    )
+    by_id = {mention["act_external_id"]: mention["relation_role"] for mention in mentions}
+    assert by_id["law-52"] == "bibliographic_reference"
+    assert by_id["law-149"] == "legal_act_reference"
+    assert by_id["law-152"] == "amendment_target"
+    collision = processing.find_act_mentions(
+        "В таблице указано значение № 152 для строки, без реквизитов акта.",
+        [catalog[2]],
+    )
+    assert collision[0]["relation_role"] == "numeric_collision"
+
+
+def test_candidate_processing_preserves_ocr_and_llm_failures():
+    pdf = Path(__file__)
     metadata = {"candidate_act_external_ids": ["act-1"], "official_title": "Изменения"}
     act = LegalAct(external_id="act-1", title="Постановление № 736")
 
@@ -290,13 +604,87 @@ def test_candidate_processing_preserves_ocr_and_llm_failures(tmp_path):
     }
 
 
+def test_failed_analysis_can_retry_saved_publication_without_reusing_stale_numeric_candidates(
+):
+    pdf = Path(__file__)
+    text = (
+        "Собрание законодательства Российской Федерации, 2004, № 52, ст. 5275. "
+        "Статья 5. О внесении изменения в Федеральный закон от 27 июля 2006 года "
+        "№ 152-ФЗ: часть 1 статьи 9 дополнить новым предложением."
+    )
+    metadata = {
+        "candidate_act_external_ids": ["law-52", "law-152"],
+        "detected_act_mentions": [{"act_external_id": "law-52", "match_basis": "act_number_only"}],
+        "extracted_text": text,
+        "text_extraction": {"status": "text_layer", "method": "pdftotext"},
+        "official_title": "Поправки",
+    }
+    acts = [
+        LegalAct(external_id="law-52", title="Федеральный закон № 52-ФЗ", number="52-ФЗ"),
+        LegalAct(
+            external_id="law-152",
+            title="Федеральный закон № 152-ФЗ",
+            number="152-ФЗ",
+            act_type="Федеральный закон",
+            adopted_on=date(2006, 7, 27),
+            issuing_authority="Российская Федерация",
+        ),
+    ]
+    failed, failed_state = processing.process_candidate_document(
+        path=pdf,
+        source_metadata=metadata,
+        watched_acts=acts,
+        publication_id="publication-1",
+        publication_url="https://example.test/publication",
+        change_analyzer=lambda **kwargs: _raise_model_error(),
+    )
+    assert failed_state == "analysis_failed"
+
+    observed = {}
+
+    def fixed_analyzer(**kwargs):
+        observed["candidate_ids"] = [act["external_id"] for act in kwargs["candidate_acts"]]
+        observed["adopted_on"] = kwargs["candidate_acts"][0]["adopted_on"]
+        return {
+            "classification": "change_detected",
+            "affected_act_external_id": "law-152",
+            "affected_act_title": "Федеральный закон № 152-ФЗ",
+            "change_nature": "amendment",
+            "summary": "Изменяется часть 1 статьи 9 закона о персональных данных.",
+            "change_basis": "Статья 5 предписывает дополнить часть 1 статьи 9.",
+            "source_quotes": [{
+                "quote": (
+                    "Статья 5. О внесении изменения в Федеральный закон от 27 июля 2006 года "
+                    "№ 152-ФЗ: часть 1 статьи 9 дополнить новым предложением."
+                ),
+                "page": 1,
+            }],
+            "source_facts": [],
+            "status": "needs_review",
+        }
+
+    retried, retry_state = processing.process_candidate_document(
+        path=pdf,
+        source_metadata=failed,
+        watched_acts=acts,
+        publication_id="publication-1",
+        publication_url="https://example.test/publication",
+        change_analyzer=fixed_analyzer,
+    )
+    assert retry_state == "needs_review"
+    assert observed["candidate_ids"] == ["law-152"]
+    assert observed["adopted_on"] == "2006-07-27"
+    assert retried["analysis_status"] == "completed"
+    assert retried["change_analysis"]["classification"] == "change_detected"
+    assert retried["candidate_act_external_ids"] == ["law-152"]
+
+
 def _raise_model_error():
     raise RuntimeError("model offline")
 
 
-def test_failed_retry_does_not_leave_previous_analysis_visible(tmp_path):
-    pdf = tmp_path / "scan.pdf"
-    pdf.write_bytes(b"%PDF-test")
+def test_failed_retry_does_not_leave_previous_analysis_visible():
+    pdf = Path(__file__)
     metadata = {
         "candidate_act_external_ids": ["act-1"],
         "official_title": "Изменения",
@@ -342,12 +730,15 @@ def test_openai_compatible_result_uses_llm_config_and_stays_for_review(monkeypat
     monkeypatch.setenv("LLM_BASE_URL", "https://api.openai.com/v1/")
     quote = "от 11 мая 2023 г. № 736 признать пункт утратившим силу"
     model_content = {
+        "classification": "change_detected",
         "affected_act_external_id": "0001202305120025",
+        "affected_act_title": "Постановление Правительства РФ № 736",
         "change_nature": "repeal",
         "summary": "В тексте предложена отмена положения постановления.",
         "change_basis": "Пункт постановления отменён согласно цитируемому положению.",
         "source_quotes": [{"quote": quote, "page": 2}],
-        "status": "linked",
+        "source_facts": [],
+        "status": "needs_review",
     }
     response_body = json.dumps(
         {"choices": [{"message": {"content": json.dumps(model_content, ensure_ascii=False)}}]}
@@ -388,6 +779,8 @@ def test_openai_compatible_result_uses_llm_config_and_stays_for_review(monkeypat
     assert requests[0][0].get_header("Authorization") == "Bearer test-api-key"
     request_body = json.loads(requests[0][0].data)
     assert request_body["model"] == "gpt-6.1-sol"
+    assert request_body["response_format"]["type"] == "json_schema"
+    assert request_body["response_format"]["json_schema"]["strict"] is True
     assert "temperature" not in request_body
     assert result["affected_act_url"].endswith("0001202305120025")
     assert result["publication_url"].endswith("0001202606010083")
@@ -510,5 +903,24 @@ def test_openai_compatible_rejects_malformed_provider_responses(monkeypatch):
             return b'{"choices": []}'
 
     monkeypatch.setattr(processing.urllib.request, "urlopen", lambda *args, **kwargs: Response())
-    with pytest.raises(RuntimeError, match="invalid JSON"):
+    with pytest.raises(RuntimeError, match="invalid JSON|empty response"):
+        processing.openai_compatible_json("system", {"text": "test"})
+
+
+def test_openai_compatible_rejects_truncated_completion(monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "test-model")
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return b'{"choices": [{"finish_reason": "length", "message": {"content": "{}"}}]}'
+
+    monkeypatch.setattr(processing.urllib.request, "urlopen", lambda *args, **kwargs: Response())
+    with pytest.raises(RuntimeError, match="truncated"):
         processing.openai_compatible_json("system", {"text": "test"})

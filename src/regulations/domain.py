@@ -36,6 +36,12 @@ class LegalAct(StrictModel):
     id: UUID = Field(default_factory=uuid4)
     external_id: str = Field(min_length=1, max_length=255)
     title: str = Field(min_length=1, max_length=1000)
+    number: str | None = Field(default=None, max_length=100)
+    act_type: str | None = Field(default=None, max_length=80)
+    adopted_on: date | None = None
+    issuing_authority: str | None = Field(default=None, max_length=500)
+    categories: tuple[str, ...] = ()
+    legal_status: str = "unknown"
 
 
 class WatchEntry(StrictModel):

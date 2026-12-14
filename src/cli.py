@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import secrets
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -20,6 +19,13 @@ from regulations.application import check_source, create_watch
 from regulations.clinic_workflow import prepare_proposals_after_source_analysis
 from regulations.infrastructure.document_processing import (
     process_candidate_document,
+)
+from regulations.infrastructure.legal_import import (
+    import_catalog,
+    load_catalog,
+)
+from regulations.infrastructure.legal_import import (
+    preview as preview_catalog,
 )
 from regulations.infrastructure.models import (
     LegalActRow,
@@ -69,6 +75,11 @@ def _parser() -> argparse.ArgumentParser:
     regs.add_parser("list")
     review = regs.add_parser("review")
     review.add_argument("--retry", action="store_true")
+    legal_import = regs.add_parser("import")
+    legal_import.add_argument("--act-id")
+    legal_import.add_argument("--category")
+    legal_import.add_argument("--dry-run", action="store_true")
+    legal_import.add_argument("--report", type=Path)
     serve = commands.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -150,7 +161,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.area == "auth" and args.auth_command == "seed-demo-users":
             demo_users = ("larisa@demo.clinicos.local", "andrey@demo.clinicos.local")
-            credentials: list[tuple[str, str]] = []
+            password = get_settings().demo_password
+            if len(password) < 12:
+                raise ValueError(
+                    "Укажите CLINICOS_DEMO_PASSWORD длиной не менее 12 символов"
+                )
             with Session(engine) as session:
                 organization = session.scalar(
                     select(OrganizationRow).where(OrganizationRow.name == "ClinicOS Demo")
@@ -164,28 +179,63 @@ def main(argv: list[str] | None = None) -> int:
                     session.add(organization)
                     session.flush()
                 for email in demo_users:
-                    if session.scalar(select(UserRow.id).where(UserRow.email == email)) is not None:
-                        continue
-                    password = secrets.token_urlsafe(24)
-                    session.add(
-                        UserRow(
-                            id=uuid4(),
-                            organization_id=organization.id,
-                            email=email,
-                            password_hash=create_password_hash(password),
-                            is_active=True,
-                            created_at=datetime.now(UTC),
+                    user = session.scalar(select(UserRow).where(UserRow.email == email))
+                    if user is not None:
+                        if user.organization_id != organization.id:
+                            raise ValueError(
+                                f"Демо-пользователь {email} принадлежит другой организации"
+                            )
+                        user.password_hash = create_password_hash(password)
+                    else:
+                        session.add(
+                            UserRow(
+                                id=uuid4(),
+                                organization_id=organization.id,
+                                email=email,
+                                password_hash=create_password_hash(password),
+                                is_active=True,
+                                created_at=datetime.now(UTC),
+                            )
                         )
-                    )
-                    credentials.append((email, password))
                 session.commit()
                 print(f"demo_users_organization={organization.name}")
-                for email, password in credentials:
-                    print(f"login={email} password={password}")
                 for email in demo_users:
-                    if not any(created_email == email for created_email, _ in credentials):
-                        print(f"login={email} status=already_exists password_not_reset")
+                    print(f"login={email} password=configured_CLINICOS_DEMO_PASSWORD")
             return 0
+        if args.area == "regulations" and args.regulations_command == "import":
+            catalog = load_catalog(Path(__file__).parent / "regulations" / "legal_act_catalog.json")
+            selected = preview_catalog(catalog, act_id=args.act_id, category=args.category)
+            if args.dry_run:
+                result = {
+                    "dry_run": True,
+                    "selected": len(selected),
+                    "acts": [
+                        {
+                            "id": item["id"],
+                            "title": item["official_title"],
+                            "categories": item["categories"],
+                            "source_url": item.get("source_url"),
+                            "validation_status": item.get("verification_status", "unverified"),
+                        }
+                        for item in selected
+                    ],
+                }
+            else:
+                with Session(engine) as session:
+                    result = import_catalog(
+                        session,
+                        catalog,
+                        FileArtifactStore(_data_dir() / "artifacts"),
+                        act_id=args.act_id,
+                        category=args.category,
+                    )
+            rendered = json.dumps(result, ensure_ascii=False, indent=2)
+            print(rendered)
+            if args.report:
+                args.report.parent.mkdir(parents=True, exist_ok=True)
+                args.report.write_text(rendered + "\n", encoding="utf-8")
+            return 1 if result.get("errors") else 0
+
         with Session(engine) as session:
             repo = SqlRegulationsRepository(session)
             if args.regulations_command == "watch":
@@ -261,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
                 if args.retry:
-                    watched = repo.list_watched_acts()
+                    catalog_acts = repo.list_catalog_acts()
                     for publication in rows:
                         metadata = publication.source_metadata
                         if metadata.get("analysis_status") == "completed":
@@ -269,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
                         metadata, processing_state = process_candidate_document(
                             path=Path(publication.artifact_path),
                             source_metadata=metadata,
-                            watched_acts=watched,
+                            watched_acts=catalog_acts,
                             publication_id=publication.external_id or "",
                             publication_url=publication.source_url or "",
                         )

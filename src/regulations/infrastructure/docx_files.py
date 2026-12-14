@@ -12,6 +12,7 @@ PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CONTENT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
 W_P = f"{{{WORD_NS}}}p"
 W_T = f"{{{WORD_NS}}}t"
+W_TBL = f"{{{WORD_NS}}}tbl"
 W_TAB = f"{{{WORD_NS}}}tab"
 W_BR = f"{{{WORD_NS}}}br"
 
@@ -129,6 +130,30 @@ def build_demo_docx(title: str, content: str) -> bytes:
             "word/styles.xml", ET.tostring(styles, encoding="utf-8", xml_declaration=True)
         )
     return buffer.getvalue()
+
+
+def build_standalone_docx(title: str, content: str) -> bytes:
+    """Build a simple standalone output without the demo-only sample table."""
+    source_bytes = build_demo_docx(title, content)
+    root, _ = _open_document(source_bytes)
+    parents = {child: parent for parent in root.iter() for child in parent}
+    for table in list(root.iter(W_TBL)):
+        parent = parents.get(table)
+        if parent is not None:
+            parent.remove(table)
+    updated_xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    output = BytesIO()
+    with ZipFile(BytesIO(source_bytes), "r") as source, ZipFile(
+        output, "w", ZIP_DEFLATED
+    ) as target:
+        for item in source.infolist():
+            data = updated_xml if item.filename == _DOCUMENT_PART else source.read(item.filename)
+            target.writestr(item, data)
+    result = output.getvalue()
+    extracted = extract_docx_text(result)
+    if content not in extracted or "Таблица для проверки чтения DOCX" in extracted:
+        raise DocxError("Проверка результата DOCX не подтвердила новый документ")
+    return result
 
 
 def extract_docx_text(docx_bytes: bytes) -> str:

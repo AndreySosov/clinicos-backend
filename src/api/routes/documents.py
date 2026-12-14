@@ -10,14 +10,18 @@ from sqlalchemy import select
 from api.authentication import CurrentPrincipalDep, get_current_principal
 from api.dependencies import ArtifactStoreDep, SessionDep
 from api.presenters import document_json, docx_response
-from api.schemas import DocumentRegulatoryActsRequest
-from regulations.clinic_workflow import import_clinic_document
+from api.schemas import DocumentRegulatoryActsRequest, DocumentRegulatoryAnalysisRequest
+from regulations.clinic_workflow import (
+    analyze_document_regulatory_links,
+    import_clinic_document,
+    import_clinic_document_version,
+)
+from regulations.infrastructure.document_processing import openai_compatible_json
 from regulations.infrastructure.models import (
     ClinicDocumentRow,
     ClinicDocumentVersionRow,
     DocumentChangeProposalRow,
     LegalActRow,
-    WatchlistRow,
 )
 
 router = APIRouter(
@@ -36,6 +40,8 @@ def create_document(
     artifact_store: ArtifactStoreDep,
     principal: CurrentPrincipalDep,
     regulatory_act_external_ids: Annotated[str, Form()] = "",
+    document_kind: Annotated[str, Form()] = "internal",
+    source_url: Annotated[str | None, Form()] = None,
 ) -> dict:
     if not document.filename or not document.filename.lower().endswith(".docx"):
         raise ValueError("Для PoC поддерживается только DOCX")
@@ -53,17 +59,17 @@ def create_document(
         regulatory_act_external_ids=act_ids,
         docx_bytes=docx_bytes,
         artifact_store=artifact_store,
+        document_kind=document_kind,
+        source_url=source_url,
     )
     session.commit()
     return document_json(session, clinic_document)
 
 
-@router.get("/regulatory-acts", summary="Список отслеживаемых актов для привязки документа")
+@router.get("/regulatory-acts", summary="Список нормативных актов для привязки документа")
 def list_regulatory_acts(session: SessionDep) -> list[dict[str, str]]:
     rows = session.execute(
         select(LegalActRow.external_id, LegalActRow.title)
-        .join(WatchlistRow, WatchlistRow.act_id == LegalActRow.id)
-        .where(WatchlistRow.enabled.is_(True))
         .order_by(LegalActRow.title, LegalActRow.external_id)
     )
     return [{"external_id": external_id, "title": title} for external_id, title in rows]
@@ -88,22 +94,76 @@ def update_document_regulatory_acts(
     if any(not value for value in selected_ids):
         raise ValueError("ID нормативного акта не может быть пустым")
     if selected_ids:
-        enabled_ids = set(
+        catalog_ids = set(
             session.scalars(
                 select(LegalActRow.external_id)
-                .join(WatchlistRow, WatchlistRow.act_id == LegalActRow.id)
-                .where(
-                    WatchlistRow.enabled.is_(True),
-                    LegalActRow.external_id.in_(selected_ids),
-                )
+                .where(LegalActRow.external_id.in_(selected_ids))
             )
         )
-        if enabled_ids != set(selected_ids):
-            raise ValueError("Выбранный акт отсутствует в списке отслеживаемых нормативных актов")
+        if catalog_ids != set(selected_ids):
+            raise ValueError("Выбранный акт отсутствует в нормативном каталоге")
 
     document.regulatory_act_external_ids = selected_ids
     session.commit()
     return document_json(session, document)
+
+
+@router.post("/{document_id}/versions", status_code=201, summary="Загрузить новую версию DOCX")
+def create_document_version(
+    document_id: UUID,
+    document: Annotated[UploadFile, File()],
+    session: SessionDep,
+    artifact_store: ArtifactStoreDep,
+    principal: CurrentPrincipalDep,
+) -> dict:
+    if not document.filename or not document.filename.lower().endswith(".docx"):
+        raise ValueError("Для PoC поддерживается только DOCX")
+    docx_bytes = document.file.read(_MAX_UPLOAD_BYTES + 1)
+    if len(docx_bytes) > _MAX_UPLOAD_BYTES or document.file.read(1):
+        raise ValueError("Размер DOCX превышает 20 МБ")
+    clinic_document = _organization_document(session, document_id, principal.organization_id)
+    import_clinic_document_version(
+        session,
+        clinic_document,
+        docx_bytes=docx_bytes,
+        artifact_store=artifact_store,
+    )
+    session.commit()
+    return document_json(session, clinic_document)
+
+
+@router.post(
+    "/{document_id}/versions/{version_number}/regulatory-analysis",
+    summary="Явно запустить анализ нормативных связей версии документа",
+)
+def analyze_document_version_regulatory_links(
+    document_id: UUID,
+    version_number: int,
+    request: DocumentRegulatoryAnalysisRequest,
+    session: SessionDep,
+    principal: CurrentPrincipalDep,
+) -> dict:
+    if not request.confirm_no_patient_data_or_personal_data:
+        raise ValueError(
+            "Перед внешним анализом подтвердите отсутствие данных пациентов и персональных данных"
+        )
+    clinic_document = _organization_document(session, document_id, principal.organization_id)
+    version = session.scalar(
+        select(ClinicDocumentVersionRow).where(
+            ClinicDocumentVersionRow.document_id == clinic_document.id,
+            ClinicDocumentVersionRow.version_number == version_number,
+        )
+    )
+    if version is None:
+        raise LookupError("Версия документа не найдена")
+    analyze_document_regulatory_links(
+        session,
+        clinic_document,
+        version,
+        analyzer=openai_compatible_json,
+    )
+    session.commit()
+    return document_json(session, clinic_document)
 
 
 @router.get("", summary="Список документов клиники")
