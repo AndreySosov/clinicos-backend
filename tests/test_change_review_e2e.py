@@ -82,7 +82,7 @@ def test_positive_and_negative_change_scenarios_through_http_api(tmp_path, monke
     monkeypatch.setattr(
         document_processing,
         "openai_compatible_json",
-        lambda system, payload: analysis_calls.append(payload) or analysis_fixture,
+        lambda system, payload, **kwargs: analysis_calls.append(payload) or analysis_fixture,
     )
     mentions = document_processing.find_act_mentions(
         verified_source_excerpt, [{"external_id": ACT_ID, "title": ACT_TITLE}]

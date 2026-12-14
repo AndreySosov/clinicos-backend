@@ -245,7 +245,14 @@ def test_scanned_candidate_extracts_old_act_citation_and_saves_review_analysis(r
     assert publication.source_metadata["change_analysis"]["status"] == "needs_review"
     assert seen["publication_id"] == CASE_659_ID
     assert seen["candidate_acts"] == [
-        {"external_id": CASE_736_ID, "title": _act_736().title, "number": ""}
+        {
+            "external_id": CASE_736_ID,
+            "title": _act_736().title,
+            "number": "",
+            "act_type": "",
+            "adopted_on": "",
+            "issuing_authority": "",
+        }
     ]
 
 

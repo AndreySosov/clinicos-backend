@@ -23,6 +23,7 @@ from regulations import clinic_workflow
 from regulations.clinic_workflow import (
     DEFAULT_ORGANIZATION_ID,
     DEMO_ACT_ID,
+    DEMO_ACT_TITLE,
     DEMO_DOCUMENT_TITLE,
     prepare_proposals_after_source_analysis,
     seed_demo_data,
@@ -72,18 +73,29 @@ def test_offline_e2e_pdf_to_http_approval_and_rejection(tmp_path, monkeypatch):
     original_pdf = artifact_store.put(original_bytes, original_digest)
     actual_llm_json = document_processing.openai_compatible_json
 
-    def deterministic_change_analyzer(system_prompt, user_payload):
+    def deterministic_change_analyzer(system_prompt, user_payload, **kwargs):
         mention = next(
             item
             for item in user_payload["detected_number_mentions"]
             if item["act_external_id"] == DEMO_ACT_ID and item["page"] == 18
         )
         return {
+            "classification": "change_detected",
             "affected_act_external_id": DEMO_ACT_ID,
+            "affected_act_title": DEMO_ACT_TITLE,
             "change_nature": "amendment",
             "summary": "Публикация № 659 утверждает изменения к акту № 736.",
             "change_basis": "Пункт 2 приложения содержит прямое положение об отмене Правил № 736.",
             "source_quotes": [{"quote": mention["quote"], "page": 18}],
+            "source_facts": [
+                {
+                    "kind": "repealed_provision",
+                    "fact": "Правила № 736 признаны утратившими силу.",
+                    "quote": mention["quote"],
+                    "page": 18,
+                }
+            ],
+            "status": "needs_review",
         }
 
     monkeypatch.setattr(
