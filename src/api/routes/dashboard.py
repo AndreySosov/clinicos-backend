@@ -37,6 +37,20 @@ router = APIRouter(
     dependencies=[Depends(get_current_principal)],
 )
 
+_CATEGORY_LABELS = {
+    "advertising_and_consumer_protection": "Реклама и защита прав потребителей",
+    "business_general": "Общие требования к деятельности клиники",
+    "cosmetology": "Косметология",
+    "consumer_protection": "Защита прав потребителей",
+    "employment": "Трудовые отношения",
+    "fire_safety": "Пожарная безопасность",
+    "medical_documents": "Медицинская документация",
+    "medical_equipment_and_drugs": "Лекарства и медицинские изделия",
+    "medical_general": "Медицинская деятельность",
+    "personal_data": "Персональные данные",
+    "sanitary": "Санитарные требования",
+}
+
 
 @router.get("/overview", response_model=DashboardOverview, summary="Сводка руководителя клиники")
 def get_dashboard_overview(
@@ -272,7 +286,11 @@ def get_dashboard_overview(
     for act in session.scalars(select(LegalActRow)):
         category_counts.update(set(act.categories or []))
     available_areas = [
-        DashboardCoverageArea(id=category, act_count=count)
+        DashboardCoverageArea(
+            id=category,
+            label=_CATEGORY_LABELS.get(category, "Другие требования"),
+            act_count=count,
+        )
         for category, count in sorted(category_counts.items())
     ]
 
@@ -374,8 +392,8 @@ def get_dashboard_overview(
         compliance=DashboardCompliance(
             status="not_assessed",
             message=(
-                "ClinicOS отслеживает только перечисленные нормативные направления. "
-                "Общая готовность клиники к проверке не оценивалась."
+                "Общая готовность клиники к проверке пока не оценивается. "
+                "Ниже перечислены направления, за изменениями в которых следит система."
             ),
             available_areas=available_areas,
         ),

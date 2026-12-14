@@ -363,6 +363,21 @@ def test_empty_dashboard_and_registered_openapi_route(runtime):
     assert path["responses"]["200"]["content"]["application/json"]["schema"]
 
 
+def test_dashboard_coverage_areas_include_user_facing_labels(runtime):
+    session, _, _ = runtime
+    organization = _organization(session, "Coverage labels clinic")
+    _act(session)
+
+    overview = get_dashboard_overview(
+        session, _principal(organization.id), limit=50, offset=0
+    )
+
+    labels = {area.id: area.label for area in overview.compliance.available_areas}
+    assert labels["medical_general"] == "Медицинская деятельность"
+    assert labels["consumer_protection"] == "Защита прав потребителей"
+    assert "backend" not in overview.compliance.message.casefold()
+
+
 def test_dashboard_overview_http_contract(tmp_path, monkeypatch):
     monkeypatch.setenv("CLINICOS_DATA_DIR", str(tmp_path))
     engine = create_engine(f"sqlite:///{tmp_path / 'dashboard-http.sqlite3'}")

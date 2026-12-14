@@ -76,6 +76,7 @@ class DashboardAttention(BaseModel):
 
 class DashboardCoverageArea(BaseModel):
     id: str
+    label: str
     act_count: int
 
 
