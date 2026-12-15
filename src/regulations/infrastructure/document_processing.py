@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 import re
 import shutil
@@ -43,7 +45,7 @@ _RUSSIAN_DATE = re.compile(
     r"июля|августа|сентября|октября|ноября|декабря)\s+(?P<year>\d{4})\s*г\.?",
     re.IGNORECASE,
 )
-PUBLICATION_ANALYSIS_PROMPT_VERSION = "publication-analysis-v2"
+PUBLICATION_ANALYSIS_PROMPT_VERSION = "publication-analysis-v3"
 PUBLICATION_ANALYSIS_SCHEMA_VERSION = "publication-analysis-v1"
 
 
@@ -423,6 +425,7 @@ def _citation_role(
     ):
         return "source_publication_reference", "Ссылка относится к самой публикации-поправке."
 
+    following = _normalize_text(page[end:min(len(page), end + 180)])
     amendment = re.search(
         r"(?:внести|вносятся|внесены|дополнить|дополняется|изложить|излагается|"
         r"заменить|признать\s+утративш|исключить).{0,180}$",
@@ -430,6 +433,9 @@ def _citation_role(
     ) or re.search(
         r"(?:изменения\s+в|изменение\s+в|в\s+части\s+изменения).{0,180}$",
         before,
+    ) or re.search(
+        r"^[\s:;,.—-]{0,20}(?:изменяется|подлежит\s+изменению).{0,100}",
+        following,
     )
     if amendment:
         return "amendment_target", "Формальная ссылка сопровождается маркером внесения изменения."
@@ -455,6 +461,7 @@ def analyze_with_llm(
     text: str,
     mentions: list[dict[str, Any]],
     known_limitations: list[str] | None = None,
+    act_version_comparison: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Ask the configured model for a review proposal; it never confirms a relation."""
     context = _analysis_context(text, mentions)
@@ -469,7 +476,9 @@ def analyze_with_llm(
         if mention.get("relation_role") in {"amendment_target", "uncertain_reference"}
     ]
     limitations = _analysis_limitations(
-        known_limitations or [], len(_full_analysis_context(text)) > _MAX_ANALYSIS_CHARS
+        known_limitations or [],
+        len(_full_analysis_context(text)) > _MAX_ANALYSIS_CHARS,
+        has_full_act_text=act_version_comparison is not None,
     )
     schema = {
         "version": PUBLICATION_ANALYSIS_SCHEMA_VERSION,
@@ -481,6 +490,25 @@ def analyze_with_llm(
             "_SourceFact"
         ]["required"],
     }
+    version_context = None
+    if act_version_comparison:
+        version_context = {
+            key: value
+            for key, value in act_version_comparison.items()
+            if key
+            in {
+                "act_external_id",
+                "previous_version_id",
+                "previous_valid_from",
+                "previous_text",
+                "previous_sha256",
+                "current_version_id",
+                "current_valid_from",
+                "current_text",
+                "current_sha256",
+                "synthetic",
+            }
+        }
     prompt = {
         "publication": {
             "id": publication_id,
@@ -490,8 +518,9 @@ def analyze_with_llm(
         "candidate_acts": candidate_acts,
         "candidate_act_context": {
             "available": "supplied identifiers, titles, number, act type, date, and authority",
-            "full_consolidated_text_supplied": False,
+            "full_consolidated_text_supplied": version_context is not None,
         },
+        "act_version_comparison": version_context,
         "detected_number_mentions": prompt_mentions,
         "document_text": context,
         "known_limitations": limitations,
@@ -526,13 +555,37 @@ def analyze_with_llm(
                 "Верни отдельные факты об утверждённом новом регулировании, датах вступления "
                 "в силу и отменённых положениях, если они прямо указаны."
             ),
-            "Не утверждай полноту сравнения с прежней редакцией: её полный текст не передан.",
+            (
+                "Если act_version_comparison передан, самостоятельно сравни полные старую и "
+                "новую редакции. Не считай готовый diff юридическим выводом; назови точное "
+                "изменённое положение и опирайся на новую редакцию."
+                if version_context
+                else (
+                    "Не утверждай полноту сравнения с прежней редакцией: "
+                    "её полный текст не передан."
+                )
+            ),
             "В source_quotes.quote указывай только цитату, без маркера СТРАНИЦА.",
             "Не выдумывай цитаты/страницы; если доказательств мало, укажи unclear и пустые цитаты.",
             "Всегда устанавливай status=needs_review.",
-            "Не делай вывод о содержании полной редакции candidate_act: её текст не предоставлен.",
+            (
+                "Не делай вывод о содержании полной редакции candidate_act, кроме сравнения "
+                "двух текстов в act_version_comparison."
+                if version_context
+                else (
+                    "Не делай вывод о содержании полной редакции candidate_act: "
+                    "её текст не предоставлен."
+                )
+            ),
         ],
     }
+    if version_context and version_context.get("synthetic") is True:
+        prompt["rules"].append(
+            "Синтетические редакции задают только гипотетическое изменение в изолированном "
+            "QA: анализируй их содержание как условную норму этого теста, но не заявляй о "
+            "реальном изменении законодательства и не объявляй материал нерелевантным только "
+            "из-за его синтетичности."
+        )
     analysis = openai_compatible_json(
         "Ты помощник для предварительного анализа нормативных актов.",
         prompt,
@@ -544,6 +597,7 @@ def analyze_with_llm(
         text,
         publication_url,
         known_limitations=limitations,
+        act_version_comparison=act_version_comparison,
     )
 
 
@@ -581,6 +635,10 @@ def openai_compatible_json(
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ],
     }
+    if urlsplit(base_url).hostname == "api.openai.com" and model.lower().startswith("gpt-6"):
+        # GPT-6 automatic prompt caching charges cache writes. Explicit mode
+        # without breakpoints disables implicit writes for this Chat Completions call.
+        payload["prompt_cache_options"] = {"mode": "explicit"}
     # OpenAI reasoning models default to a non-none reasoning effort and reject
     # temperature controls in that mode. Keep deterministic temperature for
     # ordinary OpenAI-compatible chat models.
@@ -733,15 +791,49 @@ def process_candidate_document(
     )
     metadata["candidate_act_external_ids"] = sorted(candidate_ids)
     candidate_acts = [act for act in candidates if act["external_id"] in candidate_ids]
+    previous_edition = metadata.pop("synthetic_previous_act_edition", None)
+    current_edition = metadata.pop("synthetic_current_act_edition", None)
+    act_version_comparison = None
+    if isinstance(previous_edition, dict) and isinstance(current_edition, dict):
+        previous_text = previous_edition.get("text")
+        current_text = current_edition.get("text")
+        act_external_id = previous_edition.get("act_external_id")
+        if (
+            isinstance(previous_text, str)
+            and previous_text.strip()
+            and isinstance(current_text, str)
+            and current_text.strip()
+            and isinstance(act_external_id, str)
+            and current_edition.get("act_external_id") == act_external_id
+            and act_external_id in candidate_ids
+        ):
+            act_version_comparison = {
+                "act_external_id": act_external_id,
+                "previous_version_id": previous_edition.get("version_id"),
+                "previous_valid_from": previous_edition.get("valid_from"),
+                "previous_text": previous_text,
+                "previous_sha256": hashlib.sha256(previous_text.encode("utf-8")).hexdigest(),
+                "current_version_id": current_edition.get("version_id"),
+                "current_valid_from": current_edition.get("valid_from"),
+                "current_text": current_text,
+                "current_sha256": hashlib.sha256(current_text.encode("utf-8")).hexdigest(),
+                "synthetic": previous_edition.get("synthetic") is True
+                and current_edition.get("synthetic") is True,
+            }
     try:
+        analysis_kwargs = {
+            "publication_title": metadata.get("official_title", ""),
+            "publication_url": publication_url,
+            "publication_id": publication_id,
+            "candidate_acts": candidate_acts,
+            "text": extracted.text,
+            "mentions": mentions,
+            "known_limitations": _processing_limitations(metadata, extracted),
+        }
+        if act_version_comparison is not None:
+            analysis_kwargs["act_version_comparison"] = act_version_comparison
         analysis = change_analyzer(
-            publication_title=metadata.get("official_title", ""),
-            publication_url=publication_url,
-            publication_id=publication_id,
-            candidate_acts=candidate_acts,
-            text=extracted.text,
-            mentions=mentions,
-            known_limitations=_processing_limitations(metadata, extracted),
+            **analysis_kwargs,
         )
     except Exception as exc:
         metadata["analysis_status"] = "failed"
@@ -815,6 +907,7 @@ def _validate_analysis(
     publication_url: str,
     *,
     known_limitations: list[str] | None = None,
+    act_version_comparison: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     try:
         response = PublicationAnalysisResponse.model_validate(analysis)
@@ -891,6 +984,50 @@ def _validate_analysis(
         for evidence in quotes
         if "признать утратившими силу" in _normalize_text(evidence["quote"])
     ]
+    historical_comparison = {
+        "complete": False,
+        "reason": "Полная историческая редакция изменяемого акта не была передана.",
+    }
+    if act_version_comparison:
+        comparison_act_id = act_version_comparison.get("act_external_id")
+        previous_text = act_version_comparison.get("previous_text")
+        current_edition_text = act_version_comparison.get("current_text")
+        current_hash = act_version_comparison.get("current_sha256")
+        previous_hash = act_version_comparison.get("previous_sha256")
+        if (
+            act_id == comparison_act_id
+            and isinstance(previous_text, str)
+            and previous_text.strip()
+            and isinstance(current_edition_text, str)
+            and current_edition_text.strip()
+            and current_hash == hashlib.sha256(current_edition_text.encode("utf-8")).hexdigest()
+            and previous_hash == hashlib.sha256(previous_text.encode("utf-8")).hexdigest()
+        ):
+            diff = "\n".join(
+                difflib.unified_diff(
+                    previous_text.splitlines(),
+                    current_edition_text.splitlines(),
+                    fromfile="previous-edition",
+                    tofile="current-edition",
+                    lineterm="",
+                )
+            )
+            historical_comparison = {
+                "complete": True,
+                "method": "unified_diff",
+                "previous_version_id": act_version_comparison.get("previous_version_id"),
+                "previous_valid_from": act_version_comparison.get("previous_valid_from"),
+                "current_version_id": act_version_comparison.get("current_version_id"),
+                "current_valid_from": act_version_comparison.get("current_valid_from"),
+                "previous_sha256": previous_hash,
+                "current_sha256": current_hash,
+                "diff": diff,
+                "synthetic": act_version_comparison.get("synthetic") is True,
+            }
+        else:
+            historical_comparison["reason"] = (
+                "Пара редакций не прошла проверку хэша или относится к другому акту."
+            )
     return {
         "classification": classification,
         "affected_act_external_id": act_id,
@@ -907,10 +1044,7 @@ def _validate_analysis(
         "change_basis_evidence": basis_quotes or quotes,
         "source_quotes": quotes,
         "source_facts": source_facts,
-        "historical_comparison": {
-            "complete": False,
-            "reason": "Полная историческая редакция изменяемого акта не была передана.",
-        },
+        "historical_comparison": historical_comparison,
         "known_limitations": known_limitations or [],
         "status": "needs_review",
     }
@@ -941,11 +1075,14 @@ def _full_analysis_context(text: str) -> str:
     )
 
 
-def _analysis_limitations(known: list[str], context_limited: bool) -> list[str]:
+def _analysis_limitations(
+    known: list[str], context_limited: bool, *, has_full_act_text: bool = False
+) -> list[str]:
     limitations = list(known)
-    limitations.append(
-        "Полный текст изменяемого нормативного акта не передан; доступны только реквизиты."
-    )
+    if not has_full_act_text:
+        limitations.append(
+            "Полный текст изменяемого нормативного акта не передан; доступны только реквизиты."
+        )
     if context_limited:
         limitations.append(
             "Текст публикации превышал лимит: передан только сокращённый контекст, охват неполный."

@@ -30,6 +30,13 @@ playwright-report/
 test-results/
 npm-debug.log*
 
+# Repository-root scratch output from local agent and pytest runs
+/.pytest*/
+/.tmp*/
+/pytest-*/
+/pytest-tmp*/
+/tmp/audit-pytest-*/
+
 # Python build output
 build/
 **/build/

@@ -9,6 +9,7 @@ from api.errors import register_exception_handlers
 from api.routes.auth import router as auth_router
 from api.routes.dashboard import router as dashboard_router
 from api.routes.documents import router as documents_router
+from api.routes.impact_reviews import router as impact_reviews_router
 from api.routes.legal_acts import router as legal_acts_router
 from api.routes.proposals import router as proposals_router
 from api.routes.publications import router as publications_router
@@ -46,6 +47,7 @@ def create_app(engine) -> FastAPI:
     app.include_router(publications_router)
     app.include_router(proposals_router)
     app.include_router(documents_router)
+    app.include_router(impact_reviews_router)
 
     @app.get("/", include_in_schema=False)
     def api_root() -> dict[str, str]:

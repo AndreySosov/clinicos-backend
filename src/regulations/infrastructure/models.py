@@ -277,3 +277,31 @@ class DocumentChangeProposalRow(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     decided_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
     decision_note: Mapped[str | None] = mapped_column(Text)
+
+
+class DocumentImpactReviewRow(Base):
+    """Append-only human decisions about one publication/document/version impact."""
+
+    __tablename__ = "document_impact_reviews"
+    __table_args__ = (
+        Index(
+            "ix_document_impact_reviews_result_created", "analysis_result_id", "created_at"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    analysis_result_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    publication_id: Mapped[UUID] = mapped_column(
+        ForeignKey("regulation_publications.id"), nullable=False
+    )
+    organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id"), nullable=False)
+    document_id: Mapped[UUID] = mapped_column(ForeignKey("clinic_documents.id"), nullable=False)
+    document_version_id: Mapped[UUID] = mapped_column(
+        ForeignKey("clinic_document_versions.id"), nullable=False
+    )
+    decision: Mapped[str] = mapped_column(String(40), nullable=False)
+    rationale: Mapped[str] = mapped_column(Text, nullable=False)
+    reviewer_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    evidence_description: Mapped[str | None] = mapped_column(Text)
+    evidence_links: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)

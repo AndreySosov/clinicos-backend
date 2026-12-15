@@ -27,6 +27,20 @@ class ProposalDecisionRequest(BaseModel):
     decision_note: str | None = None
 
 
+class DocumentImpactReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal[
+        "no_issue_found",
+        "document_change_required",
+        "process_change_required",
+        "more_information_required",
+    ]
+    rationale: str = Field(min_length=1, max_length=10000)
+    evidence_description: str | None = Field(default=None, max_length=5000)
+    evidence_links: list[str] = Field(default_factory=list, max_length=20)
+
+
 class DocumentRegulatoryActsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

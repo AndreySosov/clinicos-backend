@@ -709,7 +709,7 @@ def test_monitoring_scenario_7_future_effective_date_remains_cited(runtime, monk
     assert publication.source_metadata["change_analysis"]["source_facts"][0]["date"] == "2027-01-01"
 
 
-def test_monitoring_scenario_8_irrelevant_document_is_stored_without_pdf_fetch(
+def test_monitoring_scenario_8_irrelevant_document_is_not_stored_or_fetched(
     runtime, monkeypatch
 ):
     session, repository, artifact_store = runtime
@@ -734,14 +734,12 @@ def test_monitoring_scenario_8_irrelevant_document_is_stored_without_pdf_fetch(
     session.commit()
     publication = session.scalar(select(PublicationRow))
 
-    assert result.publication_count == 1
+    assert result.publication_count == 0
     assert fetched == []
-    assert publication.processing_state == "unlinked"
-    assert publication.source_metadata["triage_status"] == "irrelevant"
-    assert publication.source_metadata["source_payload_kind"] == "official_archive_listing_record"
+    assert publication is None
 
 
-def test_monitoring_scenario_9_profile_topic_with_uncertain_applicability_is_retained(
+def test_monitoring_scenario_9_uncertain_publication_is_not_stored_or_fetched(
     runtime, monkeypatch
 ):
     session, repository, artifact_store = runtime
@@ -761,10 +759,9 @@ def test_monitoring_scenario_9_profile_topic_with_uncertain_applicability_is_ret
     session.commit()
     publication = session.scalar(select(PublicationRow))
 
-    assert result.publication_count == 1
-    assert fetched == [item.publication_id]
-    assert publication.source_metadata["triage_status"] == "uncertain"
-    assert publication.link_state == "needs_review"
+    assert result.publication_count == 0
+    assert fetched == []
+    assert publication is None
 
 
 def test_monitoring_scenario_11_empty_watchlist_still_detects_catalog_act(runtime, monkeypatch):
@@ -799,7 +796,7 @@ def test_monitoring_scenario_11_empty_watchlist_still_detects_catalog_act(runtim
     assert publication.source_metadata["triage_status"] == "candidate"
 
 
-def test_uncertain_publication_is_sent_to_full_text_analysis(runtime, monkeypatch):
+def test_uncertain_publication_is_not_sent_to_full_text_analysis(runtime, monkeypatch):
     session, repository, artifact_store = runtime
     item = _monitor_item(
         "0001202606010031",
@@ -824,10 +821,9 @@ def test_uncertain_publication_is_sent_to_full_text_analysis(runtime, monkeypatc
     session.commit()
     publication = session.scalar(select(PublicationRow))
 
-    assert result.publication_count == 1
-    assert publication.source_metadata["triage_status"] == "uncertain"
-    assert publication.processing_state == "needs_review"
-    assert analyzed == [item.publication_id]
+    assert result.publication_count == 0
+    assert publication is None
+    assert analyzed == []
 
 
 def test_original_download_failure_keeps_publication_and_archive_metadata(runtime, monkeypatch):
@@ -892,9 +888,9 @@ def test_monitoring_scenario_10_repeat_deduplicates_metadata_and_original(runtim
     )
     session.commit()
 
-    assert first.publication_count == 2
+    assert first.publication_count == 1
     assert second.publication_count == 0
-    assert len(list(session.scalars(select(PublicationRow.id)))) == 2
+    assert len(list(session.scalars(select(PublicationRow.id)))) == 1
     assert fetched == [items[0].publication_id]
 
 

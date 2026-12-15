@@ -260,6 +260,93 @@ def test_publication_analysis_accepts_three_explicit_outcomes():
     )["classification"] == "insufficient_information"
 
 
+def test_publication_analysis_validates_and_records_supplied_edition_pair():
+    import hashlib
+
+    previous_text = "Статья 18.1. Политика оператора публикуется."
+    current_text = (
+        "Статья 18.1. Политика оператора публикуется. "
+        "Пересмотр проводится не реже одного раза в шесть месяцев."
+    )
+    quote = "Пересмотр проводится не реже одного раза в шесть месяцев."
+    comparison = {
+        "act_external_id": "law-152",
+        "previous_version_id": "saved-version-1",
+        "previous_valid_from": "2025-01-01",
+        "previous_text": previous_text,
+        "previous_sha256": hashlib.sha256(previous_text.encode()).hexdigest(),
+        "current_version_id": "synthetic-version-2",
+        "current_valid_from": "2027-01-01",
+        "current_text": current_text,
+        "current_sha256": hashlib.sha256(current_text.encode()).hexdigest(),
+        "synthetic": True,
+    }
+    result = processing._validate_analysis(
+        {
+            "classification": "change_detected",
+            "affected_act_external_id": "law-152",
+            "affected_act_title": "152-ФЗ",
+            "change_nature": "amendment",
+            "summary": "Введён периодический пересмотр политики.",
+            "change_basis": "Изменена часть 2 статьи 18.1.",
+            "source_quotes": [{"quote": quote, "page": 1}],
+            "source_facts": [
+                {
+                    "kind": "other",
+                    "fact": "Политика пересматривается каждые шесть месяцев.",
+                    "quote": quote,
+                    "page": 1,
+                }
+            ],
+            "status": "needs_review",
+        },
+        [{"external_id": "law-152", "title": "152-ФЗ"}],
+        current_text,
+        "https://example.test/synthetic-publication",
+        act_version_comparison=comparison,
+    )
+
+    historical = result["historical_comparison"]
+    assert historical["complete"] is True
+    assert historical["synthetic"] is True
+    assert historical["previous_sha256"] == comparison["previous_sha256"]
+    assert historical["current_sha256"] == comparison["current_sha256"]
+    assert "+Статья 18.1." in historical["diff"]
+    assert "шесть месяцев" in historical["diff"]
+
+
+def test_publication_analysis_does_not_accept_edition_pair_for_another_act():
+    import hashlib
+
+    text = "Изменение статьи 18.1."
+    previous_text = "Предыдущая редакция статьи 18.1."
+    comparison = {
+        "act_external_id": "law-149",
+        "previous_text": previous_text,
+        "previous_sha256": hashlib.sha256(previous_text.encode()).hexdigest(),
+        "current_text": text,
+        "current_sha256": hashlib.sha256(text.encode()).hexdigest(),
+    }
+    result = processing._validate_analysis(
+        {
+            "classification": "change_detected",
+            "affected_act_external_id": "law-152",
+            "affected_act_title": "152-ФЗ",
+            "change_nature": "amendment",
+            "summary": "Изменена статья.",
+            "change_basis": "Основание приведено в цитате.",
+            "source_quotes": [{"quote": text, "page": 1}],
+            "source_facts": [],
+            "status": "needs_review",
+        },
+        [{"external_id": "law-152", "title": "152-ФЗ"}],
+        text,
+        "https://example.test/synthetic-publication",
+        act_version_comparison=comparison,
+    )
+    assert result["historical_comparison"]["complete"] is False
+
+
 @pytest.mark.parametrize("summary", [None, "", 4])
 def test_publication_analysis_requires_nonempty_string_summary(summary):
     response = {
@@ -560,6 +647,11 @@ def test_act_mention_roles_exclude_bibliography_and_non_amendment_reference():
     assert by_id["law-52"] == "bibliographic_reference"
     assert by_id["law-149"] == "legal_act_reference"
     assert by_id["law-152"] == "amendment_target"
+    post_reference_amendment = processing.find_act_mentions(
+        "Федеральный закон от 27.07.2006 № 152-ФЗ. Изменяется часть 2 статьи 18.1.",
+        catalog,
+    )
+    assert post_reference_amendment[0]["relation_role"] == "amendment_target"
     collision = processing.find_act_mentions(
         "В таблице указано значение № 152 для строки, без реквизитов акта.",
         [catalog[2]],
@@ -602,6 +694,59 @@ def test_candidate_processing_preserves_ocr_and_llm_failures():
         "code": "RuntimeError",
         "message": "Обработка не завершилась. Подробности доступны в журнале backend.",
     }
+
+
+def test_candidate_processing_passes_saved_previous_edition_to_analyzer():
+    observed = {}
+    current_text = (
+        "Статья 1. Внесение изменения в Федеральный закон от 27.07.2006 № 152-ФЗ.\n"
+        "Статья 18.1. Новая редакция текста акта."
+    )
+    previous_text = "Предыдущая редакция 152-ФЗ. Статья 18.1."
+    metadata = {
+        "official_title": "Синтетическая редакция 152-ФЗ",
+        "candidate_act_external_ids": ["law-152"],
+        "synthetic_previous_act_edition": {
+            "act_external_id": "law-152",
+            "version_id": "saved-version-1",
+            "valid_from": "2025-01-01",
+            "text": previous_text,
+            "synthetic": True,
+        },
+        "synthetic_current_act_edition": {
+            "act_external_id": "law-152",
+            "version_id": "synthetic-version-2",
+            "valid_from": "2027-01-01",
+            "text": "Синтетическая новая редакция 152-ФЗ.",
+            "synthetic": True,
+        },
+    }
+
+    def analyzer(**kwargs):
+        observed.update(kwargs)
+        return {"analysis": "captured"}
+
+    processed, state = processing.process_candidate_document(
+        path=Path(__file__),
+        source_metadata=metadata,
+        watched_acts=[LegalAct(external_id="law-152", title="152-ФЗ", number="152-ФЗ")],
+        publication_id="synthetic-publication-1",
+        publication_url="https://example.test/synthetic-publication",
+        text_extractor=lambda _path: processing.PdfText(
+            "text_layer", "test-fixture", (current_text,)
+        ),
+        change_analyzer=analyzer,
+    )
+
+    assert state == "needs_review"
+    assert "synthetic_previous_act_edition" not in processed
+    assert "synthetic_current_act_edition" not in processed
+    assert observed["act_version_comparison"]["act_external_id"] == "law-152"
+    assert observed["act_version_comparison"]["previous_text"] == previous_text
+    assert observed["act_version_comparison"]["current_text"] == (
+        "Синтетическая новая редакция 152-ФЗ."
+    )
+    assert observed["act_version_comparison"]["current_sha256"]
 
 
 def test_failed_analysis_can_retry_saved_publication_without_reusing_stale_numeric_candidates(
@@ -858,6 +1003,33 @@ def test_openai_compatible_uses_llm_settings_and_ignores_legacy_routerai(monkeyp
     assert processing.openai_compatible_json("system", {"text": "test"}) == {}
     assert requests[0].full_url == "https://compatible.example/v7/chat/completions"
     assert requests[0].get_header("Authorization") == "Bearer test-key"
+
+
+def test_openai_gpt6_can_disable_implicit_prompt_cache_writes(monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "gpt-6.1-sol")
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self):
+            return b'{"choices": [{"message": {"content": "{}"}}]}'
+
+    def fake_urlopen(request, timeout):
+        requests.append(request)
+        return Response()
+
+    monkeypatch.setattr(processing.urllib.request, "urlopen", fake_urlopen)
+    assert processing.openai_compatible_json("system", {"text": "test"}) == {}
+    payload = json.loads(requests[0].data.decode("utf-8"))
+    assert payload["prompt_cache_options"] == {"mode": "explicit"}
+    assert "prompt_cache_breakpoint" not in requests[0].data.decode("utf-8")
 
 
 def test_openai_compatible_keeps_provider_neutral_fallback(monkeypatch):

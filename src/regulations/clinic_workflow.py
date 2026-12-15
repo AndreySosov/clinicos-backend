@@ -96,6 +96,32 @@ _DOCUMENT_TOPIC_TERMS = {
     "fire_safety": ("пожарн безопасност", "противопожар"),
     "business_general": ("лицензи", "лицензирован"),
 }
+
+
+def _historical_comparison_prompt(analysis: dict) -> dict:
+    """Keep audit metadata while excluding the full text diff from repeated LLM prompts."""
+    comparison = analysis.get("historical_comparison")
+    if not isinstance(comparison, dict):
+        return {"complete": False, "reason": "Historical comparison is unavailable."}
+    prompt_fields = (
+        "complete",
+        "method",
+        "previous_version_id",
+        "previous_valid_from",
+        "current_version_id",
+        "current_valid_from",
+        "previous_sha256",
+        "current_sha256",
+        "synthetic",
+        "reason",
+    )
+    return {key: comparison[key] for key in prompt_fields if key in comparison}
+
+
+def _analysis_for_document_prompt(analysis: dict) -> dict:
+    prompt_analysis = dict(analysis)
+    prompt_analysis["historical_comparison"] = _historical_comparison_prompt(analysis)
+    return prompt_analysis
 _COMMON_DOCUMENT_WORDS = {
     "и",
     "в",
@@ -1246,6 +1272,7 @@ def create_document_proposals(
             for key, value in analysis.items()
             if key not in {"source_facts", "source_quotes"}
         }
+        proposal_analysis = _analysis_for_document_prompt(proposal_analysis)
         model_result = openai_compatible_json(
             "Ты предлагаешь локальную редакционную правку внутреннего документа клиники. "
             "Не утверждай юридический вывод и используй только приложенное основание.",
@@ -1340,13 +1367,7 @@ def create_document_proposals(
                 "document_title": document.title,
                 "document_text": base_version.content,
                 "source_facts": source_facts,
-                "historical_comparison": analysis.get(
-                    "historical_comparison",
-                    {
-                        "complete": False,
-                        "reason": "Историческая редакция акта не предоставлена.",
-                    },
-                ),
+                "historical_comparison": _historical_comparison_prompt(analysis),
                 "source_quotes": source_quotes,
                 "known_limitations": [
                     "Текст изменяемого нормативного акта целиком не загружен.",
@@ -1696,7 +1717,7 @@ def assess_document_impacts(
                 "title": metadata.get("official_title", ""),
             },
             "changed_act_external_id": act_external_id,
-            "change_analysis": analysis,
+            "change_analysis": _analysis_for_document_prompt(analysis),
             "verified_source_facts": verified_source_facts,
             "verified_requirement_context": verified_requirement_context,
             "synthetic_factual_context": synthetic_factual_context,

@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from api.authentication import CurrentPrincipalDep, get_current_principal
 from api.dependencies import SessionDep
+from api.impact_reviews import impact_result_id
 from api.schemas import (
     DashboardActivity30d,
     DashboardAttention,
@@ -26,6 +27,7 @@ from regulations.infrastructure.models import (
     ClinicDocumentRow,
     ClinicDocumentVersionRow,
     DocumentChangeProposalRow,
+    DocumentImpactReviewRow,
     LegalActRow,
     PublicationRow,
     SourceCheckRow,
@@ -135,6 +137,16 @@ def get_dashboard_overview(
         ]
         for publication_id, proposals in proposals_by_publication.items()
     }
+    review_rows = list(
+        session.scalars(
+            select(DocumentImpactReviewRow)
+            .where(DocumentImpactReviewRow.organization_id == organization_id)
+            .order_by(DocumentImpactReviewRow.created_at, DocumentImpactReviewRow.id)
+        )
+    )
+    latest_reviews: dict[UUID, DocumentImpactReviewRow] = {}
+    for review in review_rows:
+        latest_reviews[review.analysis_result_id] = review
 
     publications = list(session.scalars(select(PublicationRow)))
     attention_by_publication: dict[UUID, DashboardAttentionItem] = {}
@@ -145,6 +157,7 @@ def get_dashboard_overview(
         pending = pending_by_publication.get(publication.id, [])
         document_ids = {document.id for _, document in pending}
         potential_documents: dict[UUID, ClinicDocumentRow] = {}
+        has_organization_impacts = False
         for impact in metadata.get("document_impacts", []):
             if not isinstance(impact, dict):
                 continue
@@ -155,9 +168,34 @@ def get_dashboard_overview(
             document = documents_by_id.get(document_id)
             if document is None:
                 continue
-            if impact.get("impact_status") == "needs_review" or impact.get(
+            has_organization_impacts = True
+            if impact.get("impact_status") != "needs_review" and impact.get(
                 "change_status"
-            ) == "potentially_affected":
+            ) != "potentially_affected":
+                continue
+            version_id_raw = impact.get("document_version_id")
+            try:
+                version_id = UUID(str(version_id_raw))
+            except ValueError:
+                version_id = None
+            result_id = (
+                impact_result_id(publication.id, document_id, version_id)
+                if version_id is not None
+                else None
+            )
+            review = latest_reviews.get(result_id) if result_id else None
+            if review is None or review.decision != "no_issue_found":
+                # A decision to change a process or request more information leaves an
+                # unfinished operational question. Document edits close only after DOCX approval.
+                if review and review.decision == "document_change_required":
+                    accepted = any(
+                        proposal.status == "accepted"
+                        and proposal.document_id == document_id
+                        and proposal.base_version_id == version_id
+                        for proposal, _ in all_organization_proposals
+                    )
+                    if accepted:
+                        continue
                 potential_documents[document_id] = document
 
         related_act_ids = set(metadata.get("candidate_act_external_ids") or [])
@@ -188,6 +226,7 @@ def get_dashboard_overview(
                 or (
                     classification == "change_detected"
                     and not all_organization_proposals
+                    and not has_organization_impacts
                 )
                 or metadata.get("document_proposal_error")
             )

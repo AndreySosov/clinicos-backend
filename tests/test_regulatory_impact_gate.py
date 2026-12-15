@@ -12,6 +12,7 @@ from api.authentication import Principal
 from api.routes.proposals import get_additional_output_docx
 from regulations.clinic_workflow import (
     ProposalConflictError,
+    _analysis_for_document_prompt,
     _save_document_link,
     analyze_document_regulatory_links,
     assess_document_impacts,
@@ -37,6 +38,32 @@ from regulations.infrastructure.models import (
 
 ROOT = Path(__file__).parents[1]
 ACT_ID = "2006-07-27-152"
+
+
+def test_document_prompt_excludes_full_historical_diff():
+    analysis = {
+        "summary": "Synthetic provision was added.",
+        "historical_comparison": {
+            "complete": True,
+            "method": "unified_diff",
+            "previous_sha256": "a" * 64,
+            "current_sha256": "b" * 64,
+            "diff": "entire legal act diff " * 20_000,
+            "synthetic": True,
+        },
+    }
+
+    prompt_analysis = _analysis_for_document_prompt(analysis)
+
+    assert prompt_analysis["historical_comparison"] == {
+        "complete": True,
+        "method": "unified_diff",
+        "previous_sha256": "a" * 64,
+        "current_sha256": "b" * 64,
+        "synthetic": True,
+    }
+    assert len(json.dumps(prompt_analysis)) < 500
+    assert len(analysis["historical_comparison"]["diff"]) > 300_000
 
 
 def _act(session, external_id=ACT_ID, number="152-ФЗ", title=None, categories=None):

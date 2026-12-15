@@ -251,8 +251,9 @@ class PravoPublicationSource:
         coverage_messages = [
             "Пагинация сошлась с total, сообщённым порталом; независимая "
             "полнота источника не доказана.",
-            "Заголовок каждой новой публикации классифицирован; все записи "
-            "сохранены, PDF получен только для релевантных и неопределённых.",
+            "В базу и анализ передаются только публикации с явным медицинским "
+            "или клиническим сигналом либо точной связью с каталогом актов; "
+            "остальные остаются только в сводке триажа.",
         ]
         if since is None and from_date is None:
             coverage_messages.append(
@@ -311,6 +312,8 @@ class PravoPublicationSource:
                     else "uncertain"
                 )
                 processed_ids.add(item.publication_id)
+                if triage_status != "candidate":
+                    continue
                 candidates.append(
                     (
                         item,
@@ -330,7 +333,7 @@ class PravoPublicationSource:
                 reason,
                 candidate_priority,
             ) in candidates:
-                document_fetched = triage_status != "irrelevant"
+                document_fetched = True
                 original_fetch_error = None
                 if document_fetched:
                     try:
