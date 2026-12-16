@@ -88,6 +88,11 @@ _NORMATIVE_PREFIX = re.compile(
 _REGISTRATION_NOTICE = re.compile(
     r"\bзарегистрирован(?:а|о|ы)?\b", re.IGNORECASE
 )
+_ACT_HEADER = re.compile(
+    r"^.*?\bот\s+\d{1,2}\.\d{1,2}\.\d{4}\b.*?"
+    r"(?:№|\bN)\s*\d{1,6}(?:[-–][а-яёa-z0-9]+)?",
+    re.IGNORECASE | re.DOTALL,
+)
 _AUTHORITY_WORDS = {
     "правительств",
     "министерств",
@@ -106,6 +111,7 @@ _PROFILE_ISSUER_TERMS = (
 _PROFILE_SUBJECT_TERMS = (
     "медицин",
     "здравоохран",
+    "врач",
     "косметолог",
     "косметическ",
     "персональн данн",
@@ -289,15 +295,24 @@ class PravoPublicationSource:
                 matching_catalog = _candidate_acts(item.title, eligible_catalog)
                 matching_acts = _unique_acts([*matching_watchlist, *matching_catalog])
                 profile_categories = _profile_categories(item.title)
-                if matching_watchlist:
+                admin_exclusion = _out_of_scope_health_admin_reason(item.title)
+                if admin_exclusion:
+                    triage_status = "irrelevant"
+                    reason = admin_exclusion
+                elif matching_watchlist:
                     triage_status = "candidate"
                     reason = "watchlist_title_match"
                 elif matching_catalog:
                     triage_status = "candidate"
                     reason = "catalog_title_match"
-                elif profile_categories:
+                elif profile_categories and any(
+                    category != "profile_issuer" for category in profile_categories
+                ):
                     triage_status = "candidate"
                     reason = "profile_category_title_match:" + ",".join(profile_categories)
+                elif profile_categories:
+                    triage_status = "uncertain"
+                    reason = "profile_issuer_without_clinic_topic"
                 elif _is_clearly_unrelated(item.title):
                     triage_status = "irrelevant"
                     reason = "explicit_unrelated_domain_title_match"
@@ -662,16 +677,67 @@ def _is_normative_title(title: str) -> bool:
 
 
 def _profile_categories(title: str) -> tuple[str, ...]:
-    normalized = _candidate_title_scope(title).lower().replace("ё", "е")
+    title_scope = _candidate_title_scope(title)
+    normalized = title_scope.lower().replace("ё", "е")
+    subject_scope = _ACT_HEADER.sub("", title_scope, count=1)
+    subject = subject_scope.lower().replace("ё", "е")
     matched = []
     if any(term in normalized for term in _PROFILE_ISSUER_TERMS):
         matched.append("profile_issuer")
     for category, terms in _CATEGORY_TERMS.items():
-        if any(term in normalized for term in terms):
+        if any(term in subject for term in terms):
             matched.append(category)
-    if any(term in normalized for term in _PROFILE_SUBJECT_TERMS):
+    if any(term in subject for term in _PROFILE_SUBJECT_TERMS):
         matched.append("profile_subject")
     return tuple(dict.fromkeys(matched))
+
+
+def _out_of_scope_health_admin_reason(title: str) -> str | None:
+    normalized = _candidate_title_scope(title).lower().replace("ё", "е")
+    has_oms_fund = (
+        all(
+            stem in normalized
+            for stem in (
+                "территориальн",
+                "фонд",
+                "обязательн",
+                "медицинск",
+                "страхован",
+            )
+        )
+    )
+    if has_oms_fund and any(
+        phrase in normalized
+        for phrase in (
+            "бюджетной классификац",
+            "оплате труда работников",
+            "оплаты труда работников",
+        )
+    ):
+        return "territorial_oms_fund_budget_or_payroll"
+    if (
+        "государственн" in normalized
+        and "нужд" in normalized
+        and any(term in normalized for term in ("закуп", "централизац"))
+        and (
+            "лекарственн" in normalized
+            or ("медицинск" in normalized and "издел" in normalized)
+        )
+    ):
+        return "state_medical_procurement"
+    if all(
+        stem in normalized
+        for stem in ("государственн", "программ", "развитие", "здравоохран")
+    ):
+        return "regional_health_program_administration"
+    if (
+        "расходн" in normalized
+        and "обязательств" in normalized
+        and "соглашен" in normalized
+        and "здравоохран" in normalized
+    ):
+        return "regional_health_program_financing"
+    return None
 
 
 def _is_clearly_unrelated(title: str) -> bool:

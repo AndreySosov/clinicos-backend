@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import hashlib
-import shutil
+import tempfile
 from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -38,13 +37,8 @@ CASE_PDF_HASH = "7af320a12723f96f934dfcd231e3971d80560adeeb385db058255fb1712497c
 
 @pytest.fixture
 def tmp_path():
-    # Windows sandbox ACLs deny pytest's default tmp_path_factory directory scan.
-    path = Path("local_tests/_pytest_artifacts") / uuid4().hex
-    path.mkdir(parents=True)
-    try:
-        yield path
-    finally:
-        shutil.rmtree(path)
+    with tempfile.TemporaryDirectory(prefix="clinicos-pytest-pravo-") as temp_dir:
+        yield Path(temp_dir)
 
 
 def _saved_response(url: str, max_bytes: int) -> HttpResponse:
@@ -597,6 +591,58 @@ def test_monitoring_scenario_4_new_minzdrav_order_is_candidate_without_catalog_e
     )
     assert publication.link_state == "needs_review"
     assert publication.source_metadata["analysis_status"] == "not_configured"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        (
+            "Приказ Министерства финансов и бюджетного контроля Курской области "
+            "от 23.11.2026 № 100н О внесении изменений в коды бюджетной "
+            "классификации областного бюджета и бюджета территориального фонда "
+            "обязательного медицинского страхования Курской области"
+        ),
+        (
+            "Постановление Правительства Удмуртской Республики от 10.11.2026 "
+            "№ 736 Об утверждении Положения об оплате труда работников "
+            "Территориального фонда обязательного медицинского страхования "
+            "Удмуртской Республики"
+        ),
+        (
+            "Постановление Правительства Российской Федерации от 12.06.2026 "
+            "№ 736 О централизации закупок лекарственных препаратов и "
+            "медицинских изделий для обеспечения государственных нужд"
+        ),
+        (
+            "Постановление Правительства Архангельской области от 30.09.2026 "
+            "№ 736-пп О внесении изменений в паспорт государственной программы "
+            "Архангельской области Развитие здравоохранения"
+        ),
+        (
+            "Приказ Министерства здравоохранения Мурманской области от "
+            "25.11.2026 № 613 О внесении изменения в приказ от 30.12.2025 № 736"
+        ),
+    ],
+)
+def test_health_fund_finance_and_state_program_titles_are_not_clinic_candidates(
+    runtime, monkeypatch, title
+):
+    session, repository, artifact_store = runtime
+    item = _monitor_item("0001202606010018", title)
+    fetched: list[str] = []
+
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+    )
+    session.commit()
+
+    assert result.publication_count == 0
+    assert fetched == []
+    assert session.scalar(select(PublicationRow)) is None
 
 
 def test_monitoring_scenario_5_replacement_act_keeps_repeal_relation_candidate(
