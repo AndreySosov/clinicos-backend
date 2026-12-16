@@ -66,6 +66,17 @@ _STOP_WORDS = {
     "министерства",
     "россии",
     "рф",
+    "закон",
+    "закона",
+    "закону",
+    "федеральный",
+    "федерального",
+    "федеральным",
+    "федеральном",
+    "граждан",
+    "гражданин",
+    "гражданина",
+    "гражданам",
     "номер",
 }
 _EXPLICIT_NUMBER = re.compile(r"(?:№|\bN)\s*(\d{1,5})(?:-[А-ЯЁA-Z0-9]+)?", re.IGNORECASE)
@@ -82,9 +93,6 @@ _AUTHORITY_WORDS = {
     "министерств",
     "служб",
     "агентств",
-    "федеральн",
-    "российск",
-    "федерац",
 }
 _PROFILE_ISSUER_TERMS = (
     "министерств здравоохран",
@@ -624,8 +632,6 @@ def _candidate_acts(title: str, watchlist: Sequence[LegalAct]) -> list[LegalAct]
         topical_match = len(shared) >= 3 and (
             overlap_denominator >= 3 and len(shared) / overlap_denominator >= 0.60
         )
-        authority_match = bool(_authority_tokens(act.title) & _authority_tokens(title))
-        authority_and_topic = authority_match and len(shared) >= 2
         category_and_topic = bool(title_categories.intersection(act.categories)) and len(
             shared
         ) >= 2
@@ -633,7 +639,7 @@ def _candidate_acts(title: str, watchlist: Sequence[LegalAct]) -> list[LegalAct]
         number_and_authority = bool(act_numbers & title_numbers) and bool(
             _authority_tokens(act.title) & title_authority
         )
-        if topical_match or authority_and_topic or number_and_authority or category_and_topic:
+        if topical_match or number_and_authority or category_and_topic:
             candidates.append(act)
     return candidates
 

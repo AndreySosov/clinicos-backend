@@ -928,3 +928,14 @@ def test_repeated_number_in_unrelated_regional_amendment_is_not_a_candidate():
     )
 
     assert _candidate_acts(title, [_act_736()]) == []
+
+
+def test_federal_law_boilerplate_does_not_match_medical_watchlist_authority():
+    title = (
+        "Закон Тверской области от 29.05.2026 № 24-ЗО \"О внесении изменений в закон "
+        "Тверской области о наделении органов местного самоуправления полномочиями "
+        "по обеспечению жилыми помещениями граждан в соответствии с Федеральным "
+        "законом от 08.12.2010 № 342-ФЗ о статусе военнослужащих\""
+    )
+
+    assert _candidate_acts(title, [_act_736()]) == []
