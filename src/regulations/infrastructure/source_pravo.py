@@ -90,8 +90,18 @@ _REGISTRATION_NOTICE = re.compile(
 )
 _ACT_HEADER = re.compile(
     r"^.*?\bот\s+\d{1,2}\.\d{1,2}\.\d{4}\b.*?"
-    r"(?:№|\bN)\s*\d{1,6}(?:[-–][а-яёa-z0-9]+)?",
+    r"(?:№|\bN)\s*[а-яёa-z0-9][а-яёa-z0-9./–-]*",
     re.IGNORECASE | re.DOTALL,
+)
+_REGIONAL_JURISDICTION_TERMS = (
+    "област",
+    "краев",
+    "края",
+    "республик",
+    "автономн",
+    "города москвы",
+    "санкт-петербург",
+    "севастопол",
 )
 _AUTHORITY_WORDS = {
     "правительств",
@@ -296,15 +306,19 @@ class PravoPublicationSource:
                 matching_acts = _unique_acts([*matching_watchlist, *matching_catalog])
                 profile_categories = _profile_categories(item.title)
                 admin_exclusion = _out_of_scope_health_admin_reason(item.title)
-                if admin_exclusion:
-                    triage_status = "irrelevant"
-                    reason = admin_exclusion
-                elif matching_watchlist:
+                regional_exclusion = _unspecified_regional_clinic_scope_reason(item.title)
+                if matching_watchlist:
                     triage_status = "candidate"
                     reason = "watchlist_title_match"
                 elif matching_catalog:
                     triage_status = "candidate"
                     reason = "catalog_title_match"
+                elif admin_exclusion:
+                    triage_status = "irrelevant"
+                    reason = admin_exclusion
+                elif regional_exclusion:
+                    triage_status = "uncertain"
+                    reason = regional_exclusion
                 elif profile_categories and any(
                     category != "profile_issuer" for category in profile_categories
                 ):
@@ -737,6 +751,19 @@ def _out_of_scope_health_admin_reason(title: str) -> str | None:
         and "здравоохран" in normalized
     ):
         return "regional_health_program_financing"
+    return None
+
+
+def _unspecified_regional_clinic_scope_reason(title: str) -> str | None:
+    if not _profile_categories(title):
+        return None
+    title_scope = _candidate_title_scope(title)
+    header_match = _ACT_HEADER.match(title_scope)
+    if header_match is None:
+        return None
+    normalized_header = header_match.group().lower().replace("ё", "е")
+    if any(term in normalized_header for term in _REGIONAL_JURISDICTION_TERMS):
+        return "regional_clinic_scope_not_configured"
     return None
 
 

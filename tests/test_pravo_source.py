@@ -622,6 +622,20 @@ def test_monitoring_scenario_4_new_minzdrav_order_is_candidate_without_catalog_e
             "Приказ Министерства здравоохранения Мурманской области от "
             "25.11.2026 № 613 О внесении изменения в приказ от 30.12.2025 № 736"
         ),
+        (
+            "Приказ Министерства здравоохранения Республики Алтай от 25.08.2026 "
+            "№ П-02-01/194 Об утверждении правил предоставления медицинскими "
+            "организациями платных медицинских услуг"
+        ),
+        (
+            "Приказ Министерства здравоохранения Калужской области от 14.08.2026 "
+            "№ 987 О порядке расходования средств от платных услуг и формирования цен"
+        ),
+        (
+            "Приказ Министерства здравоохранения Свердловской области от "
+            "10.09.2026 № 1277-п О реализации правил предоставления платных "
+            "медицинских услуг"
+        ),
     ],
 )
 def test_health_fund_finance_and_state_program_titles_are_not_clinic_candidates(
@@ -643,6 +657,33 @@ def test_health_fund_finance_and_state_program_titles_are_not_clinic_candidates(
     assert result.publication_count == 0
     assert fetched == []
     assert session.scalar(select(PublicationRow)) is None
+
+
+def test_regional_publication_is_candidate_when_explicitly_watchlisted(runtime, monkeypatch):
+    session, repository, artifact_store = runtime
+    title = (
+        "Приказ Министерства здравоохранения Свердловской области от "
+        "10.09.2026 № 1277-п О реализации правил предоставления платных "
+        "медицинских услуг"
+    )
+    _add_catalog_act(repository, "regional-paid-services-2010", title, watched=True)
+    item = _monitor_item("0001202606010019", title)
+    fetched: list[str] = []
+
+    result = check_source(
+        repository,
+        _monitor_source(monkeypatch, [item], fetched),
+        artifact_store,
+        from_date=CASE_DATE,
+        through_date=CASE_DATE,
+    )
+    session.commit()
+    publication = session.scalar(select(PublicationRow))
+
+    assert result.publication_count == 1
+    assert fetched == [item.publication_id]
+    assert publication.source_metadata["triage_status"] == "candidate"
+    assert publication.source_metadata["classification_reason"] == "watchlist_title_match"
 
 
 def test_monitoring_scenario_5_replacement_act_keeps_repeal_relation_candidate(
