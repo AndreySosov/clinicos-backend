@@ -269,7 +269,6 @@ def main(argv: list[str] | None = None) -> int:
                             artifact_store,
                             from_date=args.from_date,
                             through_date=args.through_date,
-                            candidate_processor=process_candidate_document,
                             publication_handler=prepare_linked_documents,
                         )
                         session.commit()

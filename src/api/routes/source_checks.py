@@ -15,7 +15,6 @@ from api.schemas import SourceCheckRequest
 from regulations.application import check_source
 from regulations.clinic_workflow import prepare_proposals_after_source_analysis
 from regulations.domain import CheckStatus
-from regulations.infrastructure.document_processing import process_candidate_document
 from regulations.infrastructure.models import PublicationRow, SourceCheckRow
 from regulations.infrastructure.repositories import (
     SourceCheckAlreadyRunning,
@@ -155,7 +154,6 @@ def _process_locked_job(engine, artifact_store, source, check_id: UUID) -> None:
                 artifact_store,
                 from_date=next_day,
                 through_date=next_day,
-                candidate_processor=process_candidate_document,
                 publication_handler=prepare_linked_documents,
                 record_check=False,
             )

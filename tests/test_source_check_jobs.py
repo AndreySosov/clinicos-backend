@@ -44,10 +44,12 @@ def test_job_resumes_after_last_committed_day_and_commits_daily_progress(tmp_pat
         check_id = check.id
 
     fetched_days: list[date] = []
+    check_options: list[dict] = []
 
     def checked_day(repository, source, artifact_store, *, from_date, through_date, **kwargs):
         assert from_date == through_date
         fetched_days.append(from_date)
+        check_options.append(kwargs)
         return CheckResult(
             id=uuid4(),
             status=CheckStatus.CHECKED_NO_CHANGES,
@@ -70,6 +72,7 @@ def test_job_resumes_after_last_committed_day_and_commits_daily_progress(tmp_pat
         assert completed.coverage_through == through
         assert completed.finished_at is not None
     assert fetched_days == [date(2026, 6, 2), date(2026, 6, 3)]
+    assert all("candidate_processor" not in options for options in check_options)
     engine.dispose()
 
 
