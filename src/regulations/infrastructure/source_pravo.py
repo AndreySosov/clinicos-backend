@@ -44,6 +44,22 @@ _ACT_HEADER = re.compile(
     r"(?:№|\bN)\s*[а-яёa-z0-9][а-яёa-z0-9./–-]*",
     re.IGNORECASE | re.DOTALL,
 )
+_CHANGE_TARGET_START = re.compile(
+    r"\b(?:внесени\w*\s+изменени\w*\s+в|признани\w*\s+утративш\w*\s+силу)\b",
+    re.IGNORECASE,
+)
+_CHANGE_CONTEXT_END = re.compile(
+    r"\b(?:в целях|для целей|для реализации|в связи с|в соответствии с|"
+    r"в рамках|во исполнение|на основании)\b",
+    re.IGNORECASE,
+)
+_ACT_REFERENCE_HEADER = re.compile(
+    r"\bот\s+(?:\d{1,2}\.\d{1,2}\.\d{4}|"
+    r"\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|"
+    r"сентября|октября|ноября|декабря)\s+\d{4}(?:\s+года)?)\s*"
+    r"(?:г(?:ода)?\.?\s*)?(?:№|\bN)\s*[а-яёa-z0-9][а-яёa-z0-9./–-]*",
+    re.IGNORECASE,
+)
 _REGIONAL_JURISDICTION_TERMS = (
     "област",
     "краев",
@@ -582,8 +598,8 @@ def _publication_id(page_url: str) -> str:
 
 
 def _candidate_acts(title: str, watchlist: Sequence[LegalAct]) -> list[LegalAct]:
-    # Similar categories and shared generic words are not a legal link. Require
-    # the act's adopted date and number together in the publication title.
+    # A citation anywhere in a long title is not evidence that the act changed.
+    # Match only the published act header or the explicitly named change target.
     return [act for act in watchlist if _has_exact_act_reference(title, act)]
 
 
@@ -640,7 +656,37 @@ def _has_exact_act_reference(title: str, act: LegalAct) -> bool:
         return False
     number, date_pattern = reference
     pattern = rf"(?<!\d){date_pattern}\s*(?:г(?:ода)?\.?\s*)?(?:№|\bN)\s*{re.escape(number)}(?!\d)"
-    return re.search(pattern, _candidate_title_scope(title), re.IGNORECASE) is not None
+    return any(
+        re.search(pattern, scope, re.IGNORECASE) is not None
+        for scope in _candidate_reference_scopes(title)
+    )
+
+
+def _candidate_reference_scopes(title: str) -> tuple[str, ...]:
+    title_scope = _candidate_title_scope(title)
+    scopes = []
+    target_start = _CHANGE_TARGET_START.search(title_scope)
+    publication_header_text = (
+        title_scope[: target_start.start()] if target_start is not None else title_scope
+    )
+    primary_header = _first_act_reference_header(publication_header_text)
+    if primary_header:
+        scopes.append(primary_header)
+
+    if target_start is not None:
+        target_text = title_scope[target_start.end() :]
+        context_end = _CHANGE_CONTEXT_END.search(target_text)
+        if context_end is not None:
+            target_text = target_text[: context_end.start()]
+        target_header = _first_act_reference_header(target_text)
+        if target_header:
+            scopes.append(target_header)
+    return tuple(scopes)
+
+
+def _first_act_reference_header(text: str) -> str:
+    match = _ACT_REFERENCE_HEADER.search(text)
+    return text[: match.end()] if match is not None else ""
 
 
 def _is_normative_title(title: str) -> bool:
