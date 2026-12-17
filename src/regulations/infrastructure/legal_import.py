@@ -295,6 +295,7 @@ def import_catalog(
     *,
     act_id: str | None = None,
     category: str | None = None,
+    fetch_sources: bool = True,
 ) -> dict:
     selected = preview(catalog, act_id=act_id, category=category)
     report = {
@@ -383,6 +384,11 @@ def import_catalog(
                 )
                 if existing_watch is None:
                     session.add(WatchlistRow(id=uuid4(), act_id=act.id, enabled=True))
+
+            if not fetch_sources:
+                session.flush()
+                session.commit()
+                continue
 
             if item.get("source_url"):
                 try:
@@ -485,6 +491,7 @@ def import_catalog(
                                 report["versions_created"] += 1
                     act.last_checked_at = datetime.now(UTC)
                 except Exception as exc:
+                    act.last_checked_at = datetime.now(UTC)
                     report["errors"].append({"act_id": item["id"], "reason": str(exc)[:500]})
             else:
                 report["errors"].append(
