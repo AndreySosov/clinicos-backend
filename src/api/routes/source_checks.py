@@ -4,8 +4,8 @@ import time
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from sqlalchemy import select
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -229,6 +229,27 @@ def get_current_source_check(session: SessionDep) -> dict:
     if check is None:
         raise HTTPException(status_code=404, detail="Активной проверки нет")
     return _serialize_check(check)
+
+
+@router.get("", summary="Получить историю проверок источника")
+def list_source_checks(
+    session: SessionDep,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    total = session.scalar(select(func.count()).select_from(SourceCheckRow)) or 0
+    checks = session.scalars(
+        select(SourceCheckRow)
+        .order_by(SourceCheckRow.started_at.desc())
+        .offset(offset)
+        .limit(limit)
+    )
+    return {
+        "items": [_serialize_check(check) for check in checks],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @router.post(
