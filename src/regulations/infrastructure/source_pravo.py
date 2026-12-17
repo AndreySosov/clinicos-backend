@@ -220,10 +220,9 @@ class PravoPublicationSource:
         coverage_messages = [
             "Пагинация сошлась с total, сообщённым порталом; независимая "
             "полнота источника не доказана.",
-            "В базу передаются только точные ссылки на акты watchlist/каталога "
-            "по дате и номеру либо узкие федеральные публикации Минздрава "
-            "по медицинскому предмету; общие тематические совпадения остаются "
-            "только в сводке триажа.",
+            "В базу передаются публикации только с точной ссылкой по дате и номеру "
+            "на акт из нормативного каталога; тематические совпадения без карточки "
+            "остаются только в сводке триажа.",
         ]
         if since is None and from_date is None:
             coverage_messages.append(
@@ -256,18 +255,15 @@ class PravoPublicationSource:
                 if matching_watchlist:
                     triage_status = "candidate"
                     reason = "watchlist_exact_date_number_reference"
+                elif matching_catalog:
+                    triage_status = "candidate"
+                    reason = "catalog_exact_date_number_reference"
                 elif admin_exclusion:
                     triage_status = "irrelevant"
                     reason = admin_exclusion
                 elif regional_exclusion:
                     triage_status = "uncertain"
                     reason = regional_exclusion
-                elif matching_catalog:
-                    triage_status = "candidate"
-                    reason = "catalog_exact_date_number_reference"
-                elif _is_federal_healthcare_candidate(item.title):
-                    triage_status = "candidate"
-                    reason = "profile_category_title_match:federal_minzdrav_clinical_subject"
                 elif profile_categories:
                     triage_status = "uncertain"
                     reason = "broad_profile_signal_without_tracked_act_reference"
@@ -283,15 +279,7 @@ class PravoPublicationSource:
                 triage_counts[triage_status] += 1
                 triage_reasons[reason] += 1
                 candidate_reasons = _candidate_reasons(item.title, matching_acts)
-                candidate_priority = (
-                    "watchlist"
-                    if matching_watchlist
-                    else "catalog"
-                    if matching_acts
-                    else "profile_candidate"
-                    if profile_categories
-                    else "uncertain"
-                )
+                candidate_priority = "watchlist" if matching_watchlist else "catalog"
                 processed_ids.add(item.publication_id)
                 if triage_status != "candidate":
                     continue
@@ -604,38 +592,6 @@ def _unique_acts(acts: Sequence[LegalAct]) -> list[LegalAct]:
     for act in acts:
         by_id.setdefault(act.external_id, act)
     return list(by_id.values())
-
-
-def _is_federal_healthcare_candidate(title: str) -> bool:
-    """Keep narrowly clinical federal Minzdrav acts outside the explicit catalog."""
-    header_match = _ACT_HEADER.match(_candidate_title_scope(title))
-    if header_match is None:
-        return False
-    header = header_match.group().lower().replace("ё", "е")
-    if any(term in header for term in _REGIONAL_JURISDICTION_TERMS):
-        return False
-    is_federal_minzdrav = (
-        "министерств здравоохран" in header
-        and ("российск федерац" in header or "россии" in header)
-    ) or "минздрав россии" in header
-    if not is_federal_minzdrav:
-        return False
-    subject = _ACT_HEADER.sub("", _candidate_title_scope(title), count=1)
-    normalized_subject = subject.lower().replace("ё", "е")
-    clinical_terms = (
-        "медицинск помощи",
-        "оказания медицин",
-        "медицинских услуг",
-        "медицинскими организациями",
-        "медицинской деятельности",
-        "медицинских изделий",
-        "лекарственных препаратов",
-        "медицинской документац",
-        "врачебной тайны",
-        "врачами",
-        "врача",
-    )
-    return any(term in normalized_subject for term in clinical_terms)
 
 
 _RUSSIAN_MONTHS = (
