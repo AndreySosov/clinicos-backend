@@ -54,7 +54,7 @@ def _serialize_check(check: SourceCheckRow) -> dict:
         publication_count = check.publication_count
     elif check.coverage_state == "incomplete":
         public_error = None
-        public_coverage = "Проверка завершена с неполным охватом."
+        public_coverage = _public_incomplete_coverage_message(check)
         publication_count = check.publication_count
     elif check.status in {"checked_no_changes", "publications_found"}:
         public_error = None
@@ -86,6 +86,43 @@ def _serialize_check(check: SourceCheckRow) -> dict:
         "started_at": check.started_at.isoformat(),
         "finished_at": check.finished_at.isoformat() if check.finished_at else None,
     }
+
+
+def _public_incomplete_coverage_message(check: SourceCheckRow) -> str:
+    internal_message = check.coverage_message or ""
+    page_incomplete = any(
+        marker in internal_message
+        for marker in ("Счётчик архива изменился", "Неполная пагинация", "Неполный дневной охват")
+    )
+    started_at = check.started_at
+    started_on = (
+        started_at.astimezone(MOSCOW_TZ).date()
+        if started_at.tzinfo is not None
+        else started_at.date()
+    )
+    current_day_is_provisional = (
+        not page_incomplete
+        and check.requested_through == started_on
+        and check.processed_through == check.requested_through
+    )
+    if current_day_is_provisional:
+        day = check.requested_through.strftime("%d.%m.%Y")
+        return (
+            f"За {day} архив проверен предварительно: список публикаций за текущий день "
+            "ещё может измениться. Система перепроверит этот день автоматически."
+        )
+    if check.coverage_through is not None and check.processed_through is not None:
+        checked_through = check.coverage_through.strftime("%d.%m.%Y")
+        incomplete_day = check.processed_through.strftime("%d.%m.%Y")
+        return (
+            f"Архив подтвердил публикации по {checked_through}, но не подтвердил полный "
+            f"список за {incomplete_day}. Результат за этот день может пополниться после "
+            "автоматической перепроверки."
+        )
+    return (
+        "Архив не подтвердил полный список публикаций за запрошенный период. "
+        "Результат может пополниться после автоматической перепроверки."
+    )
 
 
 def _resolve_range(
