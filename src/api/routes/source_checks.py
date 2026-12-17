@@ -38,18 +38,44 @@ router = APIRouter(
 
 
 def _serialize_check(check: SourceCheckRow) -> dict:
+    cancelled = check.error_code == "CancelledForDemo"
+    status = "cancelled" if cancelled else check.status
+    if cancelled:
+        public_error = None
+        public_coverage = "Запуск остановлен; его результаты не учитываются."
+        publication_count = 0
+    elif check.status == CheckStatus.FAILED.value:
+        public_error = "Не удалось завершить проверку официального источника. Попробуйте позже."
+        public_coverage = "Проверка завершилась раньше окончания запрошенного периода."
+        publication_count = check.publication_count
+    elif check.status == CheckStatus.RUNNING.value:
+        public_error = None
+        public_coverage = "Проверка выполняется; результаты обновляются."
+        publication_count = check.publication_count
+    elif check.coverage_state == "incomplete":
+        public_error = None
+        public_coverage = "Проверка завершена с неполным охватом."
+        publication_count = check.publication_count
+    elif check.status in {"checked_no_changes", "publications_found"}:
+        public_error = None
+        public_coverage = "Запрошенный период обработан; полнота архива отдельно не подтверждена."
+        publication_count = check.publication_count
+    else:
+        public_error = None
+        public_coverage = None
+        publication_count = check.publication_count
+
     return {
         "id": str(check.id),
-        "status": check.status,
-        "publication_count": check.publication_count,
-        "error_message": check.error_message,
-        "error_code": check.error_code,
+        "status": status,
+        "publication_count": publication_count,
+        "error_message": public_error,
         "coverage_start": check.coverage_start.isoformat() if check.coverage_start else None,
         "coverage_through": (
             check.coverage_through.isoformat() if check.coverage_through else None
         ),
         "coverage_state": check.coverage_state,
-        "coverage_message": check.coverage_message,
+        "coverage_message": public_coverage,
         "requested_from": check.requested_from.isoformat() if check.requested_from else None,
         "requested_through": (
             check.requested_through.isoformat() if check.requested_through else None
