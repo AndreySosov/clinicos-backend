@@ -28,6 +28,8 @@ from regulations.infrastructure.source_pravo import (
 )
 from regulations.infrastructure.storage import FileArtifactStore
 
+MAX_SOURCE_CHECK_DAYS = 31
+
 router = APIRouter(
     prefix="/api/source-checks",
     tags=["Проверки источника"],
@@ -78,6 +80,15 @@ def _resolve_range(
         )
     if start > through:
         raise HTTPException(status_code=422, detail="Дата начала позже даты окончания")
+    if (through - start).days + 1 > MAX_SOURCE_CHECK_DAYS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Период одной проверки ограничен "
+                f"{MAX_SOURCE_CHECK_DAYS} календарными днями. "
+                "Разбейте исторический период на несколько запусков."
+            ),
+        )
     return start, through
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -26,59 +27,9 @@ PAGE_SIZE = 200
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_PDF_BYTES = 60 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 40
+REQUEST_ATTEMPTS = 3
+REQUEST_RETRY_DELAY_SECONDS = 1.0
 
-_STOP_WORDS = {
-    "в",
-    "во",
-    "и",
-    "из",
-    "к",
-    "на",
-    "о",
-    "об",
-    "от",
-    "по",
-    "с",
-    "со",
-    "у",
-    "для",
-    "при",
-    "внесении",
-    "изменений",
-    "утверждении",
-    "признании",
-    "утратившим",
-    "утратившими",
-    "силу",
-    "некоторых",
-    "акт",
-    "акта",
-    "актов",
-    "постановление",
-    "постановления",
-    "правительство",
-    "правительства",
-    "российской",
-    "федерации",
-    "приказ",
-    "приказа",
-    "министерство",
-    "министерства",
-    "россии",
-    "рф",
-    "закон",
-    "закона",
-    "закону",
-    "федеральный",
-    "федерального",
-    "федеральным",
-    "федеральном",
-    "граждан",
-    "гражданин",
-    "гражданина",
-    "гражданам",
-    "номер",
-}
 _EXPLICIT_NUMBER = re.compile(r"(?:№|\bN)\s*(\d{1,5})(?:-[А-ЯЁA-Z0-9]+)?", re.IGNORECASE)
 _NORMATIVE_PREFIX = re.compile(
     r"^\s*(?:федеральный\s+закон|закон\s+рф|кодекс|приказ|постановление|"
@@ -103,12 +54,6 @@ _REGIONAL_JURISDICTION_TERMS = (
     "санкт-петербург",
     "севастопол",
 )
-_AUTHORITY_WORDS = {
-    "правительств",
-    "министерств",
-    "служб",
-    "агентств",
-}
 _PROFILE_ISSUER_TERMS = (
     "министерств здравоохран",
     "минздрав",
@@ -275,9 +220,10 @@ class PravoPublicationSource:
         coverage_messages = [
             "Пагинация сошлась с total, сообщённым порталом; независимая "
             "полнота источника не доказана.",
-            "В базу и анализ передаются только публикации с явным медицинским "
-            "или клиническим сигналом либо точной связью с каталогом актов; "
-            "остальные остаются только в сводке триажа.",
+            "В базу передаются только точные ссылки на акты watchlist/каталога "
+            "по дате и номеру либо узкие федеральные публикации Минздрава "
+            "по медицинскому предмету; общие тематические совпадения остаются "
+            "только в сводке триажа.",
         ]
         if since is None and from_date is None:
             coverage_messages.append(
@@ -309,24 +255,22 @@ class PravoPublicationSource:
                 regional_exclusion = _unspecified_regional_clinic_scope_reason(item.title)
                 if matching_watchlist:
                     triage_status = "candidate"
-                    reason = "watchlist_title_match"
-                elif matching_catalog:
-                    triage_status = "candidate"
-                    reason = "catalog_title_match"
+                    reason = "watchlist_exact_date_number_reference"
                 elif admin_exclusion:
                     triage_status = "irrelevant"
                     reason = admin_exclusion
                 elif regional_exclusion:
                     triage_status = "uncertain"
                     reason = regional_exclusion
-                elif profile_categories and any(
-                    category != "profile_issuer" for category in profile_categories
-                ):
+                elif matching_catalog:
                     triage_status = "candidate"
-                    reason = "profile_category_title_match:" + ",".join(profile_categories)
+                    reason = "catalog_exact_date_number_reference"
+                elif _is_federal_healthcare_candidate(item.title):
+                    triage_status = "candidate"
+                    reason = "profile_category_title_match:federal_minzdrav_clinical_subject"
                 elif profile_categories:
                     triage_status = "uncertain"
-                    reason = "profile_issuer_without_clinic_topic"
+                    reason = "broad_profile_signal_without_tracked_act_reference"
                 elif _is_clearly_unrelated(item.title):
                     triage_status = "irrelevant"
                     reason = "explicit_unrelated_domain_title_match"
@@ -541,12 +485,20 @@ class PravoPublicationSource:
 
     def _get(self, url: str, max_bytes: int) -> HttpResponse:
         _require_official_host(url)
-        try:
-            response = self._fetcher(url, max_bytes)
-        except (OSError, TimeoutError, urllib.error.URLError) as exc:
-            raise SourceUnavailableError(
-                f"Official source request failed for {url}: {exc}"
-            ) from exc
+        response = None
+        for attempt in range(1, REQUEST_ATTEMPTS + 1):
+            try:
+                response = self._fetcher(url, max_bytes)
+                break
+            except (OSError, TimeoutError, urllib.error.URLError) as exc:
+                if attempt == REQUEST_ATTEMPTS:
+                    raise SourceUnavailableError(
+                        f"Official source request failed for {url} after "
+                        f"{REQUEST_ATTEMPTS} attempts: {exc}"
+                    ) from exc
+                time.sleep(REQUEST_RETRY_DELAY_SECONDS * attempt)
+        if response is None:  # Defensive: the retry loop either returns or raises.
+            raise SourceUnavailableError(f"Official source request returned no response for {url}")
         _require_official_host(response.final_url)
         if not response.body:
             raise SourceFormatError(f"Official source returned an empty body for {url}")
@@ -642,35 +594,9 @@ def _publication_id(page_url: str) -> str:
 
 
 def _candidate_acts(title: str, watchlist: Sequence[LegalAct]) -> list[LegalAct]:
-    # Portal titles can append a registration number that is unrelated to the
-    # publication's own act number. A bare number is also not a legal relation:
-    # numbers such as 736 repeat across authorities and subjects.
-    title_scope = _candidate_title_scope(title)
-    title_words = _words(title_scope)
-    title_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(title_scope)}
-    title_authority = _authority_tokens(title_scope)
-    title_categories = set(_profile_categories(title_scope)) - {
-        "profile_issuer",
-        "profile_subject",
-    }
-    candidates = []
-    for act in watchlist:
-        act_words = _words(act.title)
-        overlap_denominator = min(len(act_words), len(title_words))
-        shared = act_words & title_words
-        topical_match = len(shared) >= 3 and (
-            overlap_denominator >= 3 and len(shared) / overlap_denominator >= 0.60
-        )
-        category_and_topic = bool(title_categories.intersection(act.categories)) and len(
-            shared
-        ) >= 2
-        act_numbers = _act_numbers(act)
-        number_and_authority = bool(act_numbers & title_numbers) and bool(
-            _authority_tokens(act.title) & title_authority
-        )
-        if topical_match or number_and_authority or category_and_topic:
-            candidates.append(act)
-    return candidates
+    # Similar categories and shared generic words are not a legal link. Require
+    # the act's adopted date and number together in the publication title.
+    return [act for act in watchlist if _has_exact_act_reference(title, act)]
 
 
 def _unique_acts(acts: Sequence[LegalAct]) -> list[LegalAct]:
@@ -680,8 +606,85 @@ def _unique_acts(acts: Sequence[LegalAct]) -> list[LegalAct]:
     return list(by_id.values())
 
 
-def _is_profile_normative_candidate(title: str) -> bool:
-    return bool(_is_normative_title(title) and _profile_categories(title))
+def _is_federal_healthcare_candidate(title: str) -> bool:
+    """Keep narrowly clinical federal Minzdrav acts outside the explicit catalog."""
+    header_match = _ACT_HEADER.match(_candidate_title_scope(title))
+    if header_match is None:
+        return False
+    header = header_match.group().lower().replace("ё", "е")
+    if any(term in header for term in _REGIONAL_JURISDICTION_TERMS):
+        return False
+    is_federal_minzdrav = (
+        "министерств здравоохран" in header
+        and ("российск федерац" in header or "россии" in header)
+    ) or "минздрав россии" in header
+    if not is_federal_minzdrav:
+        return False
+    subject = _ACT_HEADER.sub("", _candidate_title_scope(title), count=1)
+    normalized_subject = subject.lower().replace("ё", "е")
+    clinical_terms = (
+        "медицинск помощи",
+        "оказания медицин",
+        "медицинских услуг",
+        "медицинскими организациями",
+        "медицинской деятельности",
+        "медицинских изделий",
+        "лекарственных препаратов",
+        "медицинской документац",
+        "врачебной тайны",
+        "врачами",
+        "врача",
+    )
+    return any(term in normalized_subject for term in clinical_terms)
+
+
+_RUSSIAN_MONTHS = (
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+
+
+def _act_reference_parts(act: LegalAct) -> tuple[str, str] | None:
+    act_date = act.adopted_on
+    if act_date is None:
+        date_match = re.search(r"\bот\s+(\d{1,2})\.(\d{1,2})\.(\d{4})", act.title, re.IGNORECASE)
+        if date_match is None:
+            return None
+        day, month, year = (int(part) for part in date_match.groups())
+        try:
+            act_date = date(year, month, day)
+        except ValueError:
+            return None
+    number_text = act.number or ""
+    number_match = re.search(r"\d{1,5}", number_text)
+    if number_match is None:
+        number_match = _EXPLICIT_NUMBER.search(act.title)
+    if number_match is None:
+        return None
+    number = number_match.group(0) if number_text else number_match.group(1)
+    day = act_date.day
+    numeric_date = act_date.strftime("%d.%m.%Y")
+    long_date = f"{day}\\s+{_RUSSIAN_MONTHS[act_date.month - 1]}\\s+{act_date.year}(?:\\s+года)?"
+    return number, rf"(?:{numeric_date}|{long_date})"
+
+
+def _has_exact_act_reference(title: str, act: LegalAct) -> bool:
+    reference = _act_reference_parts(act)
+    if reference is None:
+        return False
+    number, date_pattern = reference
+    pattern = rf"(?<!\d){date_pattern}\s*(?:г(?:ода)?\.?\s*)?(?:№|\bN)\s*{re.escape(number)}(?!\d)"
+    return re.search(pattern, _candidate_title_scope(title), re.IGNORECASE) is not None
 
 
 def _is_normative_title(title: str) -> bool:
@@ -791,62 +794,19 @@ def _archive_listing_payload(item: _ArchiveItem, published_on: date) -> bytes:
 
 
 def _candidate_reasons(title: str, acts: Sequence[LegalAct]) -> dict[str, list[str]]:
-    title_scope = _candidate_title_scope(title)
-    title_numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(title_scope)}
-    title_words = _words(title_scope)
-    title_authority = _authority_tokens(title_scope)
-    title_categories = set(_profile_categories(title_scope)) - {
-        "profile_issuer",
-        "profile_subject",
-    }
     reasons: dict[str, list[str]] = {}
     for act in acts:
-        act_numbers = _act_numbers(act)
-        shared_topics = _words(act.title) & title_words
-        matches: list[str] = []
-        if act_numbers & title_numbers:
-            matches.append("act_number_in_title")
-        if title_authority & _authority_tokens(act.title):
-            matches.append("issuing_authority_in_title")
-        shared_categories = title_categories.intersection(act.categories)
-        if shared_categories:
-            matches.append("shared_catalog_categories:" + ",".join(sorted(shared_categories)))
-        if len(shared_topics) >= 2:
-            matches.append("shared_topic_terms:" + ",".join(sorted(shared_topics)))
-        reasons[act.external_id] = matches
+        reasons[act.external_id] = (
+            ["exact_adopted_date_and_number"]
+            if _has_exact_act_reference(title, act)
+            else []
+        )
     return reasons
-
-
-def _act_numbers(act: LegalAct) -> set[str]:
-    numbers = {match.group(1) for match in _EXPLICIT_NUMBER.finditer(act.title)}
-    if act.number:
-        match = re.search(r"\d{1,5}", act.number)
-        if match:
-            numbers.add(match.group())
-    if act.external_id.isdigit() and len(act.external_id) <= 5:
-        numbers.add(act.external_id)
-    return numbers
 
 
 def _candidate_title_scope(title: str) -> str:
     """Exclude portal registration metadata from title matching and diagnostics."""
     return _REGISTRATION_NOTICE.split(title, maxsplit=1)[0]
-
-
-def _authority_tokens(text: str) -> set[str]:
-    return {
-        token
-        for token in _words(text)
-        if any(token.startswith(stem) for stem in _AUTHORITY_WORDS)
-    }
-
-
-def _words(text: str) -> set[str]:
-    return {
-        word
-        for word in re.findall(r"[а-яёa-z0-9]+", text.lower().replace("ё", "е"))
-        if len(word) >= 3 and word not in _STOP_WORDS
-    }
 
 
 def _publication_kind(title: str) -> PublicationKind:
