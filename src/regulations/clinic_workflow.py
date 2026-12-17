@@ -96,6 +96,18 @@ _DOCUMENT_TOPIC_TERMS = {
     "fire_safety": ("пожарн безопасност", "противопожар"),
     "business_general": ("лицензи", "лицензирован"),
 }
+_DOCUMENT_TOPIC_LABELS = {
+    "personal_data": "персональные данные",
+    "medical_general": "медицинская деятельность",
+    "cosmetology": "косметология",
+    "sanitary": "санитарные и эпидемиологические требования",
+    "medical_equipment_and_drugs": "лекарственные препараты и медицинские изделия",
+    "medical_documents": "медицинская документация",
+    "employment": "трудовые отношения",
+    "advertising_and_consumer_protection": "реклама и защита прав потребителей",
+    "fire_safety": "пожарная безопасность",
+    "business_general": "лицензирование деятельности",
+}
 
 
 def _historical_comparison_prompt(analysis: dict) -> dict:
@@ -502,7 +514,8 @@ def _candidate_reason(
         return str(rule["reason"])
     shared = sorted(set(act.categories or []).intersection(topic_tags))
     if shared:
-        return "Совпадают категории акта и темы документа: " + ", ".join(shared) + "."
+        labels = [_DOCUMENT_TOPIC_LABELS.get(topic, "иные требования") for topic in shared]
+        return "Общие темы акта и документа: " + "; ".join(labels) + "."
     return "Тематическое совпадение слов названия акта с текстом документа."
 
 
